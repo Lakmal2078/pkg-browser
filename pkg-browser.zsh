@@ -224,7 +224,9 @@ _pkg_backend_count_upgradable() {
       fi
       ;;
     *)
-      apt list --upgradable 2>/dev/null | grep -c 'upgradable' || printf '0\n'
+      local n
+      n=$(apt list --upgradable 2>/dev/null | grep -c 'upgradable' 2>/dev/null) || true
+      printf '%d\n' "${n:-0}"
       ;;
   esac
 }
@@ -533,8 +535,17 @@ _show_activity() {
       search)  ac=$'\033[33m' ;;
       *)       ac=$'\033[37m' ;;
     esac
+    local pkg_w=$(( w - 32 ))
+    (( pkg_w < 1 )) && pkg_w=1
+    if (( ${#pkg} > pkg_w )); then
+      if (( pkg_w > 3 )); then
+        pkg="${pkg:0:$(( pkg_w - 3 ))}..."
+      else
+        pkg="${pkg:0:$pkg_w}"
+      fi
+    fi
     printf '%s|  \033[2m%s\033[0m  %s%-8s\033[0m  %-*s%s|\n' \
-      "$BDR_CLR" "$ts" "$ac" "${act// /}" $(( w - 32 )) "$pkg" "$BDR_CLR"
+      "$BDR_CLR" "$ts" "$ac" "${act// /}" "$pkg_w" "$pkg" "$BDR_CLR"
   done
   printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n\033[0m'
 }

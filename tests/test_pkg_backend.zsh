@@ -145,11 +145,17 @@ assert_eq "CACHE_ALL count"   "4" "$(wc -l < "$CACHE_ALL" | tr -d ' ')"
 assert_eq "CACHE_INST count"  "2" "$(wc -l < "$CACHE_INST" | tr -d ' ')"
 assert_eq "CACHE_AVAIL count" "2" "$(wc -l < "$CACHE_AVAIL" | tr -d ' ')"
 
-# 4. Stats box uses backend upgradable count
+# 4. Stats box uses backend upgradable count (and handles 0 upgradable cleanly)
 stats_out=$(_stats_box)
 assert_contains "stats box shows Installed 2"  "Installed      2" "$stats_out"
 assert_contains "stats box shows Available 2"  "Available      2" "$stats_out"
 assert_contains "stats box shows Upgradable 1" "Upgradable     1" "$stats_out"
+
+rm -f "$PKG_BROWSER_FAKE_DIR/upgradable.txt"
+stats_zero_out=$(_stats_box)
+assert_contains "stats box handles 0 upgradable without error" "Total          4" "$stats_zero_out"
+debian_upgr=$(PKG_BROWSER_BACKEND=debian _pkg_backend_count_upgradable)
+assert_ok "debian count_upgradable outputs single integer" zsh -c '[[ "$1" =~ "^[0-9]+$" ]]' -- "$debian_upgr"
 
 # 5. Preview tabs via Package Backend seam
 echo "info" > "$TAB_FILE"
