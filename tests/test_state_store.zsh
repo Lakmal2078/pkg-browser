@@ -14,6 +14,7 @@ export PKG_BROWSER_BACKEND="fake"
 mkdir -p "$PKG_BROWSER_FAKE_DIR/info"
 
 cat > "$PKG_BROWSER_FAKE_DIR/all.txt" <<'EOF'
+0ad-data                             - Real-time strategy game data
 curl                                 command line tool for transferring data
 git                                  fast revision control system
 ripgrep                              line-oriented search tool
@@ -137,11 +138,12 @@ assert_eq "latest activity entry kept" "pkg-final" "$(tail -1 "$ACTIVITY_LOG" | 
 all_lines=$(_build_list "all")
 inst_lines=$(_build_list "installed")
 avail_lines=$(_build_list "available")
-assert_eq "_build_list all count"       "3" "$(printf '%s\n' "$all_lines" | wc -l | tr -d ' ')"
+assert_eq "_build_list all count"       "4" "$(printf '%s\n' "$all_lines" | wc -l | tr -d ' ')"
 assert_eq "_build_list installed count" "1" "$(printf '%s\n' "$inst_lines" | wc -l | tr -d ' ')"
-assert_eq "_build_list available count" "2" "$(printf '%s\n' "$avail_lines" | wc -l | tr -d ' ')"
+assert_eq "_build_list available count" "3" "$(printf '%s\n' "$avail_lines" | wc -l | tr -d ' ')"
 assert_ok "installed list marks git with ✔"   grep -q '^✔ git ' <<< "$inst_lines"
 assert_ok "available list marks curl with ✘"  grep -q '^✘ curl ' <<< "$avail_lines"
+assert_ok "hyphenated pkg desc not corrupted" grep -q '^✘ 0ad-data                           - Real-time strategy game data$' <<< "$avail_lines"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

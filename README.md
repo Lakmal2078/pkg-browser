@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Shell](https://img.shields.io/badge/Shell-Zsh-f0a429.svg?logo=gnu-bash&logoColor=white)](https://www.zsh.org/)
-[![Platform](https://img.shields.io/badge/Platform-Debian%20%7C%20Ubuntu%20%7C%20Termux-E95420.svg?logo=ubuntu&logoColor=white)](#-prerequisites--dependencies)
-[![FZF Powered](https://img.shields.io/badge/Search-fzf%20v0.58+-3572A5.svg?logo=gnubash&logoColor=white)](https://github.com/junegunn/fzf)
+[![Platform](https://img.shields.io/badge/Platform-Debian%20%7C%20Ubuntu%20%7C%20PRoot%20%7C%20Termux-E95420.svg?logo=ubuntu&logoColor=white)](#-prerequisites--dependencies)
+[![FZF Powered](https://img.shields.io/badge/Search-fzf%20v0.44+-3572A5.svg?logo=gnubash&logoColor=white)](https://github.com/junegunn/fzf)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/Lakmal2078/pkg-browser/pulls)
 
 > **A blazing-fast, modern interactive terminal package browser and manager for Debian, Ubuntu, and Termux (Android).**  
@@ -19,6 +19,7 @@
 - [🎨 Built-in Themes](#-built-in-themes)
 - [🛠️ Prerequisites & Dependencies](#️-prerequisites--dependencies)
 - [🚀 Quick Start & Installation](#-quick-start--installation)
+- [🏗️ Architecture & Testing](#️-architecture--testing)
 - [📁 Paths & Configuration](#-paths--configuration)
 - [🗑️ Uninstallation](#️-uninstallation)
 - [🤝 Contributing & Support](#-contributing--support)
@@ -48,11 +49,12 @@ Managing packages in Debian-based distributions and Termux often involves jumpin
   - Automatic language and tool identification mapping distinct icons for Python, Node.js, Rust, Go, C/C++, Docker, Git, Web servers, and system utilities.
 * **🎨 Built-in Theme Engine (`CTRL-Y`):**
   - Switch on the fly between curated palettes: **Cyber** (Catppuccin/Cyberpunk), **Nord**, **Gruvbox**, **Rosé Pine**, and **Monochrome**. Your chosen theme is persisted across sessions.
-* **📊 Live Statistics & Activity Logging:**
-  - Integrated status panel tracking installed, available, and upgradable package counts with real-time visual capacity bars.
-  - Automatic audit trail saved to `~/.cache/pkg-browser/activity.log`.
+* **📊 Auto-Fit Responsive Dashboard & Activity Logging:**
+  - Modern rounded Unicode panels (`╭─╮│╰─╯`) that dynamically auto-fit both terminal width and height across narrow mobile Termux/PRoot screens and wide desktop terminals.
+  - Integrated status panel tracking installed, available, and upgradable package counts with smooth Unicode capacity bars (`█░`) and a responsive 2-column keybinding cheatsheet.
+  - Automatic bounded audit trail (200 entries) saved atomically to `~/.cache/pkg-browser/activity.log`.
 * **🛡️ Security & Portability:**
-  - Built with defensive shell practices: TOCTOU symlink protection, strict input sanitization, subshell isolation, and native support for Termux path prefixes.
+  - Built with defensive shell practices: atomic `mktemp` + `mv` cache writes, strict package-name validation, safe subshell callback quoting, native PRoot root (`EUID=0`) handling without `sudo`, and full Termux path prefix support.
 
 ---
 
@@ -151,6 +153,25 @@ git clone https://github.com/Lakmal2078/pkg-browser.git
 cd pkg-browser
 chmod +x pkg-browser.zsh
 ./pkg-browser.zsh
+```
+
+---
+
+## 🏗️ Architecture & Testing
+
+`pkg-browser.zsh` keeps single-file portability while organizing its internals into four deepened modules (documented in [`GLOSSARY.md`](GLOSSARY.md)):
+
+- **Package Backend & Platform Adapters**: Owns platform detection (`debian` / `termux` / `fake`), privilege escalation (`EUID=0` PRoot root & `sudo`), package-name validation, and all `apt`/`dpkg`/`pkg` calls behind one seam (`PKG_BROWSER_BACKEND`).
+- **Preview Extractor & Dual-Mode Renderer**: Separates pure in-process metadata/dependency/file/activity extraction from a single dual-mode renderer (`markdown` for `glow`, or raw `ansi` via `PKG_BROWSER_RENDER_MODE`).
+- **State Store**: Side-effect-free on `source`, with lazy directory creation, unified TTL checks, atomic writes, and single-place cache invalidation (`CACHE_DIR` overridable for isolated runs).
+- **Fzf Runner**: Caches `fzf` capability probing once per session, centralizes safe `zsh -c` callback quoting, and decodes picker keybindings into clean intents (`PKG_BROWSER_FZF_CMD` overridable for TTY-free testing).
+
+### Running the Test Suite
+
+All behavioral tests run without requiring live `apt`, `dpkg`, `glow`, or a TTY:
+
+```bash
+for t in tests/test_*.zsh; do zsh "$t" || exit 1; done
 ```
 
 ---

@@ -178,7 +178,7 @@ _pkg_backend_list_all() {
       apt_out=$(apt-cache search '' 2>/dev/null)
       if [[ -n "$apt_out" ]]; then
         printf '%s\n' "$apt_out" \
-          | awk '{printf "%-35s  %s\n", $1, substr($0,index($0,$2))}' \
+          | awk '{pkg=$1; desc=$0; sub(/^[^[:space:]]+[[:space:]]+(-[[:space:]]+)?/, "", desc); printf "%-35s  %s\n", pkg, desc}' \
           | sort -k1,1
       else
         pkg list-all 2>/dev/null \
@@ -192,7 +192,7 @@ _pkg_backend_list_all() {
       ;;
     *)
       apt-cache search '' 2>/dev/null \
-        | awk '{printf "%-35s  %s\n", $1, substr($0,index($0,$2))}' \
+        | awk '{pkg=$1; desc=$0; sub(/^[^[:space:]]+[[:space:]]+(-[[:space:]]+)?/, "", desc); printf "%-35s  %s\n", pkg, desc}' \
         | sort -k1,1
       ;;
   esac
@@ -517,75 +517,153 @@ _log_activity() {
   } | tail -200 | _state_write_atomic "$ACTIVITY_LOG"
 }
 
+# ================================================================
+#  UI PANEL HELPERS (auto-fit responsive rounded Unicode boxes)
+# ================================================================
+_ui_term_cols() {
+  local c=""
+  local sz; sz=$(stty size </dev/tty 2>/dev/null || true)
+  if [[ -n "$sz" ]]; then
+    c="${sz#* }"
+  elif [[ -n "${COLUMNS:-}" && "$COLUMNS" =~ '^[0-9]+$' ]]; then
+    c="$COLUMNS"
+  else
+    c=$(tput cols 2>/dev/null || echo 80)
+  fi
+  (( c < 30 )) && c=30
+  printf '%d\n' "$c"
+}
+
+_ui_term_rows() {
+  local r=""
+  local sz; sz=$(stty size </dev/tty 2>/dev/null || true)
+  if [[ -n "$sz" ]]; then
+    r="${sz%% *}"
+  elif [[ -n "${LINES:-}" && "$LINES" =~ '^[0-9]+$' ]]; then
+    r="$LINES"
+  else
+    r=$(tput lines 2>/dev/null || echo 24)
+  fi
+  (( r < 14 )) && r=14
+  printf '%d\n' "$r"
+}
+
+_ui_box_width() {
+  local cols; cols=$(_ui_term_cols)
+  local w=$(( cols - 2 ))
+  (( w < 28 )) && w=28
+  printf '%d\n' "$w"
+}
+
+_ui_repeat() {
+  local ch="$1" n="$2"
+  (( n <= 0 )) && return 0
+  local out=""
+  local i
+  for (( i=0; i<n; i++ )); do out+="$ch"; done
+  printf '%s' "$out"
+}
+
+_ui_panel_top() {
+  local w="$1" title="${2:-}"
+  if [[ -n "$title" ]]; then
+    local pad=$(( w - ${#title} - 3 ))
+    (( pad < 1 )) && pad=1
+    printf '%s╭─ %s%s %s%s╮\033[0m\n' \
+      "$BDR_CLR" "$HDR_CLR" "$title" "$BDR_CLR" "$(_ui_repeat '─' "$pad")"
+  else
+    printf '%s╭%s╮\033[0m\n' "$BDR_CLR" "$(_ui_repeat '─' "$w")"
+  fi
+}
+
+_ui_panel_div() {
+  local w="$1"
+  printf '%s├%s┤\033[0m\n' "$BDR_CLR" "$(_ui_repeat '─' "$w")"
+}
+
+_ui_panel_bot() {
+  local w="$1"
+  printf '%s╰%s╯\033[0m\n' "$BDR_CLR" "$(_ui_repeat '─' "$w")"
+}
+
 _show_activity() {
   [[ ! -s "$ACTIVITY_LOG" ]] && return
-  local cols; cols=$(tput cols 2>/dev/null || echo 80)
-  local w=$(( cols < 72 ? cols - 4 : 68 ))
-  printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n'
-  printf '%s|%s  Recent Activity%-*s%s|\n' "$BDR_CLR" "$HDR_CLR" $(( w - 17 )) '' "$BDR_CLR"
-  printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n'
-  tail -6 "$ACTIVITY_LOG" | while IFS= read -r line; do
-    local ts="${line:0:16}"
-    local act="${line:18:8}"
-    local pkg="${line:28}"
-    local ac
-    case "${act// /}" in
-      install) ac=$'\033[32m' ;;
-      remove)  ac=$'\033[31m' ;;
-      search)  ac=$'\033[33m' ;;
-      *)       ac=$'\033[37m' ;;
+  local max_rows="${1:-6}"
+  local w; w=$(_ui_box_width)
+  _ui_panel_top "$w" "Recent Activity"
+
+  local line ts act act_trim pkg ac pkg_w ts_short
+  tail -"$max_rows" "$ACTIVITY_LOG" | while IFS= read -r line; do
+    ts="${line:0:16}"
+    ts_short="${line:5:11}"
+    act="${line:18:8}"
+    act_trim="${act// /}"
+    pkg="${line:28}"
+    case "$act_trim" in
+      install) ac=$'\033[1;32m' ;;
+      remove)  ac=$'\033[1;31m' ;;
+      search)  ac=$'\033[1;33m' ;;
+      *)       ac=$'\033[37m'   ;;
     esac
-    local pkg_w=$(( w - 32 ))
-    (( pkg_w < 1 )) && pkg_w=1
-    if (( ${#pkg} > pkg_w )); then
-      if (( pkg_w > 3 )); then
-        pkg="${pkg:0:$(( pkg_w - 3 ))}..."
-      else
-        pkg="${pkg:0:$pkg_w}"
+    if (( w < 48 )); then
+      pkg_w=$(( w - 23 ))
+      (( pkg_w < 1 )) && pkg_w=1
+      if (( ${#pkg} > pkg_w )); then
+        (( pkg_w > 3 )) && pkg="${pkg:0:$(( pkg_w - 3 ))}..." || pkg="${pkg:0:$pkg_w}"
       fi
+      printf '%s│\033[0m \033[2m%s\033[0m %s%-7s\033[0m %-*s %s│\033[0m\n' \
+        "$BDR_CLR" "$ts_short" "$ac" "${act_trim:0:7}" "$pkg_w" "$pkg" "$BDR_CLR"
+    else
+      pkg_w=$(( w - 30 ))
+      (( pkg_w < 1 )) && pkg_w=1
+      if (( ${#pkg} > pkg_w )); then
+        (( pkg_w > 3 )) && pkg="${pkg:0:$(( pkg_w - 3 ))}..." || pkg="${pkg:0:$pkg_w}"
+      fi
+      printf '%s│\033[0m \033[2m%s\033[0m  %s%-8s\033[0m  %-*s %s│\033[0m\n' \
+        "$BDR_CLR" "$ts" "$ac" "$act_trim" "$pkg_w" "$pkg" "$BDR_CLR"
     fi
-    printf '%s|  \033[2m%s\033[0m  %s%-8s\033[0m  %-*s%s|\n' \
-      "$BDR_CLR" "$ts" "$ac" "${act// /}" "$pkg_w" "$pkg" "$BDR_CLR"
   done
-  printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n\033[0m'
+  _ui_panel_bot "$w"
 }
 
 # ================================================================
 #  STATS BOX
 # ================================================================
 _stats_box() {
-  local total inst avail upgr cols w
+  local total inst avail upgr w
   total=$(wc -l < "$CACHE_ALL" 2>/dev/null || echo 0)
   inst=$(wc -l  < "$CACHE_INST" 2>/dev/null || echo 0)
   avail=$(wc -l < "$CACHE_AVAIL" 2>/dev/null || echo 0)
   upgr=$(_pkg_backend_count_upgradable)
   [[ -z "$upgr" ]] && upgr=0
 
-  cols=$(tput cols 2>/dev/null || echo 80)
-  w=$(( cols < 72 ? cols - 4 : 68 ))
+  w=$(_ui_box_width)
+  _ui_panel_top "$w" "Package Statistics"
 
-  printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n'
-  printf '%s|%s  Package Statistics%-*s%s|\n' "$BDR_CLR" "$STA_CLR" $(( w - 20 )) '' "$BDR_CLR"
-  printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n'
-
-  local bar_max=$(( w - 34 ))
-  (( bar_max < 1 )) && bar_max=1
+  local pct=$(( total > 0 ? inst * 100 / total : 0 ))
+  local bar_max=$(( w - 27 ))
+  (( bar_max < 6 )) && bar_max=6
   local i_bar=$(( total > 0 ? inst * bar_max / total : 0 ))
+  (( inst > 0 && i_bar == 0 )) && i_bar=1
   (( i_bar > bar_max )) && i_bar=$bar_max
   local a_bar=$(( bar_max - i_bar ))
-  printf '%s|  \033[32mInstalled  %5d  [' "$BDR_CLR" "$inst"
-  (( i_bar > 0 )) && printf '%0.s#' $(seq 1 "$i_bar")
-  (( a_bar > 0 )) && printf '%0.s.' $(seq 1 "$a_bar")
-  printf ']\033[0m%s  |\n' "$BDR_CLR"
+  local filled; filled=$(_ui_repeat '█' "$i_bar")
+  local empty;  empty=$(_ui_repeat '░' "$a_bar")
 
-  printf '%s|  \033[36mAvailable  %5d\033[0m%-*s%s|\n' \
-    "$BDR_CLR" "$avail" $(( w - 19 )) '' "$BDR_CLR"
-  printf '%s|  \033[33mTotal      %5d\033[0m%-*s%s|\n' \
-    "$BDR_CLR" "$total" $(( w - 19 )) '' "$BDR_CLR"
-  (( upgr > 0 )) && \
-    printf '%s|  \033[31mUpgradable %5d\033[0m%-*s%s|\n' \
-      "$BDR_CLR" "$upgr" $(( w - 19 )) '' "$BDR_CLR"
-  printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n\033[0m'
+  printf '%s│\033[0m \033[1;32m●\033[0m \033[1;32mInstalled  %5d\033[0m  \033[32m%s\033[2m%s\033[0m \033[1;37m%3d%%\033[0m %s│\033[0m\n' \
+    "$BDR_CLR" "$inst" "$filled" "$empty" "$pct" "$BDR_CLR"
+
+  local tail_pad=$(( w - 20 ))
+  (( tail_pad < 0 )) && tail_pad=0
+  printf '%s│\033[0m \033[1;36m●\033[0m \033[36mAvailable  %5d\033[0m%*s %s│\033[0m\n' \
+    "$BDR_CLR" "$avail" "$tail_pad" "" "$BDR_CLR"
+  printf '%s│\033[0m \033[1;33m●\033[0m \033[33mTotal      %5d\033[0m%*s %s│\033[0m\n' \
+    "$BDR_CLR" "$total" "$tail_pad" "" "$BDR_CLR"
+  if (( upgr > 0 )); then
+    printf '%s│\033[0m \033[1;31m●\033[0m \033[1;31mUpgradable %5d\033[0m%*s %s│\033[0m\n' \
+      "$BDR_CLR" "$upgr" "$tail_pad" "" "$BDR_CLR"
+  fi
+  _ui_panel_bot "$w"
 }
 
 # ================================================================
@@ -705,55 +783,103 @@ _size_bar() {
 }
 
 # ================================================================
-#  DASHBOARD  (startup screen with True Color banner)
+#  DASHBOARD  (auto-fit responsive panels inspired by menu -i)
 # ================================================================
 _dashboard() {
   clear
-  local cols; cols=$(tput cols 2>/dev/null || echo 80)
-  local w=$(( cols < 76 ? cols - 2 : 74 ))
-
-  # ── True Color Gradient Banner ──────────────────────────────────
-  local -a banner_lines=(
-    "  ____  _  _____ ____  ____   _____        _______ _____ _____  "
-    " |  _ \| |/ / __|  _ \|  _ \ / _ \ \      / / ____|_   _|  __ \ "
-    " | |_) | ' /| |_ | |_) | |_) | | | \ \ /\ / /|  _|   | | | |__) |"
-    " |  __/| . \|  _||  _ <|  _ <| |_| |\ V  V / | |___  | | |  _  / "
-    " |_|   |_|\_|___|_| \_|_| \_\\___/  \_/\_/  |_____| |_| |_|  \_\ "
-  )
-
-  for line in "${banner_lines[@]}"; do
-    local pad=$(( (w - 65) / 2 ))
-    (( pad < 0 )) && pad=0
-    printf '%*s' "$pad" ""
-    _gradient_print "$line"
-  done
-  echo ""
-
-  # ── Subtitle & Platform ──────────────────────────────────────────
+  local w; w=$(_ui_box_width)
+  local rows; rows=$(_ui_term_rows)
   local plat; plat=$(_pkg_backend_platform_label)
-  printf '%s  Interactive Package Browser  |  %s  |  Theme: %s\033[0m\n\n' \
-    "$HDR_CLR" "$plat" "$CURRENT_THEME"
+  local now_time; now_time=$(date '+%H:%M')
+  local compact_h=0
+  (( rows < 28 )) && compact_h=1
 
-  # ── Stats & Activity ─────────────────────────────────────────────
+  # ── Top Brand & Status Panel ────────────────────────────────────
+  _ui_panel_top "$w"
+  local title title_len
+  if (( w < 34 )); then
+    title="✦ PKG-BROWSER ✦"
+    title_len=15
+  else
+    title="✦  P K G - B R O W S E R  ✦"
+    title_len=27
+  fi
+  local lpad=$(( (w - title_len) / 2 ))
+  (( lpad < 0 )) && lpad=0
+  local rpad=$(( w - lpad - title_len ))
+  (( rpad < 0 )) && rpad=0
+  printf '%s│\033[0m%*s' "$BDR_CLR" "$lpad" ""
+  _gradient_print "$title" | tr -d '\n'
+  printf '%*s%s│\033[0m\n' "$rpad" "" "$BDR_CLR"
+
+  _ui_panel_div "$w"
+  local info_plain info_colored
+  if (( w < 54 )); then
+    info_plain=" ● ${now_time}  ● ${plat}  ● ${CURRENT_THEME}"
+    info_colored=" \033[1;32m●\033[0m \033[1;34m${now_time}\033[0m  \033[1;32m●\033[0m \033[36m${plat}\033[0m  \033[1;32m●\033[0m \033[35m${CURRENT_THEME}\033[0m"
+  else
+    info_plain=" ● Time: ${now_time}  ● OS: ${plat}  ● Theme: ${CURRENT_THEME}"
+    info_colored=" \033[1;32m●\033[0m \033[1;34mTime:\033[0m ${now_time}  \033[1;32m●\033[0m \033[1;34mOS:\033[0m ${plat}  \033[1;32m●\033[0m \033[1;34mTheme:\033[0m \033[1;35m${CURRENT_THEME}\033[0m"
+  fi
+  if (( ${#info_plain} > w )); then
+    info_plain=" ● ${now_time} ● ${CURRENT_THEME}"
+    info_colored=" \033[1;32m●\033[0m \033[1;34m${now_time}\033[0m \033[1;32m●\033[0m \033[35m${CURRENT_THEME}\033[0m"
+  fi
+  local info_pad=$(( w - ${#info_plain} ))
+  (( info_pad < 0 )) && info_pad=0
+  printf '%s│\033[0m%b%*s%s│\033[0m\n' "$BDR_CLR" "$info_colored" "$info_pad" "" "$BDR_CLR"
+  _ui_panel_bot "$w"
+  (( ! compact_h )) && echo ""
+
+  # ── Stats & Activity ────────────────────────────────────────────
   _stats_box
-  echo ""
-  _show_activity
-  echo ""
+  if [[ -s "$ACTIVITY_LOG" ]] && (( rows >= 20 )); then
+    (( ! compact_h )) && echo ""
+    local act_limit=6
+    (( rows < 34 )) && act_limit=3
+    (( rows < 25 )) && act_limit=2
+    _show_activity "$act_limit"
+  fi
+  (( ! compact_h )) && echo ""
 
-  # ── Cheatsheet ───────────────────────────────────────────────────
-  printf '%s  Keybindings:\033[0m\n' "$HDR_CLR"
-  printf '  \033[2m%-22s\033[0m  %s\n' \
-    "ENTER"        "Install / Remove selected" \
-    "TAB"          "Multi-select toggle" \
-    "CTRL-F"       "Cycle filter (All/Installed/Available)" \
-    "CTRL-S"       "Search by file path" \
-    "CTRL-T"       "Cycle preview tab (Info/Deps/Files/Log)" \
-    "CTRL-R"       "Refresh package cache" \
-    "CTRL-Y"       "Open theme selector" \
-    "ESC"          "Quit"
-  echo ""
+  # ── Keybindings Panel (auto 2-column on wide/medium screens) ────
+  _ui_panel_top "$w" "Keybindings"
+  local -a keys=(
+    "ENTER|Install / Remove"
+    "TAB|Multi-select toggle"
+    "CTRL-F|Cycle filter mode"
+    "CTRL-S|Search by file path"
+    "CTRL-T|Cycle preview tab"
+    "CTRL-R|Refresh pkg cache"
+    "CTRL-Y|Switch color theme"
+    "ESC|Quit browser"
+  )
+  local i k1 d1 k2 d2
+  if (( w >= 56 )); then
+    local d_w=$(( (w - 21) / 2 ))
+    local rem=$(( w - 21 - d_w * 2 ))
+    for (( i=1; i<=${#keys[@]}; i+=2 )); do
+      k1="${keys[$i]%%|*}"; d1="${keys[$i]#*|}"
+      k2="${keys[$((i+1))]%%|*}"; d2="${keys[$((i+1))]#*|}"
+      (( ${#d1} > d_w )) && d1="${d1:0:$(( d_w - 3 ))}..."
+      (( ${#d2} > d_w )) && d2="${d2:0:$(( d_w - 3 ))}..."
+      printf '%s│\033[0m \033[1;36m%-7s\033[0m \033[37m%-*s\033[0m \033[2m│\033[0m \033[1;36m%-7s\033[0m \033[37m%-*s\033[0m %*s%s│\033[0m\n' \
+        "$BDR_CLR" "$k1" "$d_w" "$d1" "$k2" "$d_w" "$d2" "$rem" "" "$BDR_CLR"
+    done
+  else
+    local desc_w=$(( w - 12 ))
+    (( desc_w < 8 )) && desc_w=8
+    for (( i=1; i<=${#keys[@]}; i++ )); do
+      k1="${keys[$i]%%|*}"; d1="${keys[$i]#*|}"
+      (( ${#d1} > desc_w )) && d1="${d1:0:$(( desc_w - 3 ))}..."
+      printf '%s│\033[0m  \033[1;36m%-8s\033[0m \033[37m%-*s\033[0m %s│\033[0m\n' \
+        "$BDR_CLR" "$k1" "$desc_w" "$d1" "$BDR_CLR"
+    done
+  fi
+  _ui_panel_bot "$w"
+  (( ! compact_h )) && echo ""
 
-  printf '%s  Press ENTER to open browser...\033[0m ' "$HDR_CLR"
+  printf '  \033[1;32m❯\033[0m \033[1;36mPress ENTER to open browser...\033[0m '
   read -r
 }
 
@@ -1230,7 +1356,8 @@ _build_list() {
       is_inst = ($1 in inst)
       if (mode == "installed" && !is_inst) next
       if (mode == "available" && is_inst)  next
-      desc = substr($0, index($0, $2))
+      desc = $0
+      sub(/^[^[:space:]]+[[:space:]]+/, "", desc)
       marker = is_inst ? "✔" : "✘"
       printf "%s %-33s  %s\n", marker, $1, desc
     }
@@ -1382,7 +1509,7 @@ _fzf_runner_exec() {
     --color="$FZF_COLORS" \
     --pointer="❯" \
     --border=double \
-    "$@" 2>/dev/null
+    "$@"
 }
 
 _fzf_runner_decode_intent() {
