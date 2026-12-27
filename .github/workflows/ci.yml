@@ -21,6 +21,17 @@ jobs:
       - name: Validate Zsh syntax
         run: |
           zsh -n pkg-browser.zsh
+          zsh -n tests/test_pkg_backend.zsh
+          zsh -n tests/test_preview_modules.zsh
+          zsh -n tests/test_state_store.zsh
+          zsh -n tests/test_fzf_runner.zsh
+
+      - name: Run behavioral tests
+        run: |
+          zsh tests/test_pkg_backend.zsh
+          zsh tests/test_preview_modules.zsh
+          zsh tests/test_state_store.zsh
+          zsh tests/test_fzf_runner.zsh
 
       - name: Validate Bash installer scripts
         run: |

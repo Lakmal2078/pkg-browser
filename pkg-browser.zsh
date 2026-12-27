@@ -15,21 +15,11 @@ export LANG="${LANG:-en_US.UTF-8}"
 export LC_ALL="${LC_ALL:-en_US.UTF-8}"
 export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
 
-# ── ANSI helpers ────────────────────────────────────────────────
-_esc()  { printf '\033[%sm' "$1"; }
-_bold() { printf '\033[1m'; }
-_rst()  { printf '\033[0m'; }
-
 # zsh prompt colours (only for print -P outside fzf)
 C_TITLE="%F{cyan}%B";  C_OK="%F{green}%B"
 C_WARN="%F{yellow}%B"; C_ERR="%F{red}%B"; C_RST="%f%b"
 
-# ── Runtime flags ───────────────────────────────────────────────
-SUDO="sudo"
-if (( EUID == 0 )) || [[ -n "${PREFIX:-}" && "$PREFIX" == *termux* ]]; then
-  SUDO=""
-fi
-
+# ── Tool detection ──────────────────────────────────────────────
 # Check for bat/batcat
 USE_BAT=0; BAT_CMD=""
 for _b in bat batcat; do
@@ -45,13 +35,12 @@ if command -v glow &>/dev/null; then
 fi
 export USE_GLOW GLOW_CMD
 
-IS_TERMUX=0
-[[ -n "$PREFIX" && "$PREFIX" == *termux* ]] && IS_TERMUX=1
-export IS_TERMUX
-
-# ── Cache paths ─────────────────────────────────────────────────
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/pkg-browser"
-mkdir -m 0700 -p "$CACHE_DIR"
+# ================================================================
+#  STATE STORE (local-substitutable, side-effect-free on source)
+#  Owns all cache/preference paths, lazy dir creation, unified TTL
+#  checks, atomic writes, and cache invalidation.
+# ================================================================
+CACHE_DIR="${CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pkg-browser}"
 CACHE_ALL="$CACHE_DIR/all.txt"
 CACHE_INST="$CACHE_DIR/installed.txt"
 CACHE_AVAIL="$CACHE_DIR/available.txt"
@@ -59,10 +48,360 @@ CACHE_TS="$CACHE_DIR/timestamp"
 CACHE_FILES="$CACHE_DIR/files.txt"
 CACHE_FILES_TS="$CACHE_DIR/files_timestamp"
 CACHE_PREVIEW_DIR="$CACHE_DIR/previews"
-mkdir -m 0700 -p "$CACHE_PREVIEW_DIR"
 ACTIVITY_LOG="$CACHE_DIR/activity.log"
 THEME_FILE="$CACHE_DIR/theme"
-export CACHE_DIR CACHE_ALL CACHE_INST CACHE_AVAIL ACTIVITY_LOG CACHE_PREVIEW_DIR
+TAB_FILE="$CACHE_DIR/preview_tab"
+export CACHE_DIR CACHE_ALL CACHE_INST CACHE_AVAIL ACTIVITY_LOG CACHE_PREVIEW_DIR TAB_FILE
+
+_state_init() {
+  [[ -d "$CACHE_DIR" ]] || mkdir -m 0700 -p "$CACHE_DIR"
+  [[ -d "$CACHE_PREVIEW_DIR" ]] || mkdir -m 0700 -p "$CACHE_PREVIEW_DIR"
+}
+
+_state_write_atomic() {
+  local target="$1"
+  local dir="${target:h}"
+  [[ -d "$dir" ]] || mkdir -m 0700 -p "$dir"
+  local tmp
+  tmp=$(mktemp "${dir}/.tmp.XXXXXX" 2>/dev/null || mktemp)
+  cat > "$tmp" && mv -f "$tmp" "$target"
+}
+
+_state_is_stale() {
+  local target="$1" ttl="$2" ts_file="${3:-}"
+  [[ ! -s "$target" ]] && return 0
+  local now; now=$(date +%s)
+  local mtime=0
+  if [[ -n "$ts_file" ]]; then
+    [[ ! -f "$ts_file" ]] && return 0
+    mtime=$(cat "$ts_file" 2>/dev/null || echo 0)
+  else
+    mtime=$(stat -c %Y "$target" 2>/dev/null || echo 0)
+  fi
+  (( now - mtime > ttl ))
+}
+
+_state_get_tab() {
+  [[ -r "$TAB_FILE" ]] && cat "$TAB_FILE" || printf 'info\n'
+}
+
+_state_set_tab() {
+  printf '%s\n' "$1" | _state_write_atomic "$TAB_FILE"
+}
+
+_state_get_theme() {
+  [[ -r "$THEME_FILE" ]] && cat "$THEME_FILE" || printf 'cyber\n'
+}
+
+_state_set_theme() {
+  printf '%s\n' "$1" | _state_write_atomic "$THEME_FILE"
+}
+
+_state_invalidate_catalog() {
+  rm -f "$CACHE_TS"
+}
+
+_state_invalidate_all() {
+  rm -f "$CACHE_TS" "$CACHE_FILES" "$CACHE_FILES_TS"
+  rm -f "$CACHE_PREVIEW_DIR"/*.txt(N) 2>/dev/null || true
+}
+
+# ================================================================
+#  PACKAGE BACKEND & PLATFORM ADAPTERS
+#  Deep module owning platform detection, privilege escalation,
+#  package-name validation, and all package-manager invocations.
+#  Override via PKG_BROWSER_BACKEND=auto|debian|termux|fake
+# ================================================================
+_pkg_backend_resolve() {
+  case "${PKG_BROWSER_BACKEND:-auto}" in
+    debian|termux|fake)
+      printf '%s\n' "$PKG_BROWSER_BACKEND"
+      ;;
+    *)
+      if [[ -n "${PREFIX:-}" && "$PREFIX" == *termux* ]]; then
+        printf 'termux\n'
+      else
+        printf 'debian\n'
+      fi
+      ;;
+  esac
+}
+
+_pkg_backend_validate_name() {
+  local pkg="$1"
+  [[ -n "$pkg" && "$pkg" =~ '^[a-z0-9][a-z0-9+.-]*$' ]]
+}
+
+_pkg_adapter_debian_sudo() {
+  (( EUID == 0 )) && return 0
+  printf 'sudo\n'
+}
+
+_pkg_backend_platform_label() {
+  case "$(_pkg_backend_resolve)" in
+    termux) printf 'Termux/Android\n' ;;
+    fake)   printf 'Test/Fake\n' ;;
+    *)      printf 'Debian/Ubuntu\n' ;;
+  esac
+}
+
+_pkg_backend_fzf_install_hint() {
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      printf 'pkg install fzf\n'
+      ;;
+    fake)
+      printf 'fake install fzf\n'
+      ;;
+    *)
+      local sudo_cmd; sudo_cmd=$(_pkg_adapter_debian_sudo)
+      if [[ -n "$sudo_cmd" ]]; then
+        printf '%s apt install fzf\n' "$sudo_cmd"
+      else
+        printf 'apt install fzf\n'
+      fi
+      ;;
+  esac
+}
+
+_pkg_backend_supports_changelog() {
+  case "$(_pkg_backend_resolve)" in
+    termux) return 1 ;;
+    *)      return 0 ;;
+  esac
+}
+
+_pkg_backend_list_all() {
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      local apt_out
+      apt_out=$(apt-cache search '' 2>/dev/null)
+      if [[ -n "$apt_out" ]]; then
+        printf '%s\n' "$apt_out" \
+          | awk '{printf "%-35s  %s\n", $1, substr($0,index($0,$2))}' \
+          | sort -k1,1
+      else
+        pkg list-all 2>/dev/null \
+          | awk 'NR>1{split($1,a,"/");printf "%-35s  %s %s\n",a[1],$2,$3}' \
+          | sort -k1,1
+      fi
+      ;;
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/all.txt"
+      [[ -r "$f" ]] && sort -k1,1 "$f"
+      ;;
+    *)
+      apt-cache search '' 2>/dev/null \
+        | awk '{printf "%-35s  %s\n", $1, substr($0,index($0,$2))}' \
+        | sort -k1,1
+      ;;
+  esac
+}
+
+_pkg_backend_list_installed() {
+  case "$(_pkg_backend_resolve)" in
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/installed.txt"
+      [[ -r "$f" ]] && sort "$f"
+      ;;
+    *)
+      dpkg-query -W -f='${Package}\n' 2>/dev/null | sort
+      ;;
+  esac
+}
+
+_pkg_backend_count_upgradable() {
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      printf '0\n'
+      ;;
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/upgradable.txt"
+      if [[ -r "$f" ]]; then
+        wc -l < "$f" | tr -d ' '
+      else
+        printf '0\n'
+      fi
+      ;;
+    *)
+      apt list --upgradable 2>/dev/null | grep -c 'upgradable' || printf '0\n'
+      ;;
+  esac
+}
+
+_pkg_backend_show_info() {
+  local pkg="$1"
+  _pkg_backend_validate_name "$pkg" || return 1
+  case "$(_pkg_backend_resolve)" in
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/info/${pkg}.txt"
+      [[ -r "$f" ]] && cat "$f"
+      ;;
+    *)
+      apt-cache show -- "$pkg" 2>/dev/null
+      ;;
+  esac
+}
+
+_pkg_backend_status() {
+  local pkg="$1"
+  _pkg_backend_validate_name "$pkg" || return 1
+  case "$(_pkg_backend_resolve)" in
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/status/${pkg}.txt"
+      if [[ -r "$f" ]]; then
+        cat "$f"
+      elif [[ -r "${PKG_BROWSER_FAKE_DIR:-}/installed.txt" ]] \
+        && grep -qxF "$pkg" "${PKG_BROWSER_FAKE_DIR}/installed.txt"; then
+        printf 'install ok installed 1.0.0\n'
+      fi
+      ;;
+    *)
+      dpkg-query -W -f='${Status} ${Version}' -- "$pkg" 2>/dev/null
+      ;;
+  esac
+}
+
+_pkg_backend_rdepends() {
+  local pkg="$1"
+  _pkg_backend_validate_name "$pkg" || return 1
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      return 0
+      ;;
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/rdepends/${pkg}.txt"
+      [[ -r "$f" ]] && head -10 "$f"
+      ;;
+    *)
+      apt-cache rdepends \
+        --no-suggests --no-conflicts --no-breaks \
+        --no-replaces --no-enhances -- "$pkg" 2>/dev/null \
+        | awk 'NR>1&&/^  /{gsub(/^ +/,"");print}' \
+        | head -10
+      ;;
+  esac
+}
+
+_pkg_backend_list_files() {
+  local pkg="$1"
+  _pkg_backend_validate_name "$pkg" || return 1
+  case "$(_pkg_backend_resolve)" in
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/files/${pkg}.list"
+      [[ -r "$f" ]] && grep -v '^\.$' "$f" | sort
+      ;;
+    *)
+      dpkg -L -- "$pkg" 2>/dev/null | grep -v '^\.$' | sort
+      ;;
+  esac
+}
+
+_pkg_backend_changelog_uri() {
+  local pkg="$1"
+  _pkg_backend_validate_name "$pkg" || return 1
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      return 0
+      ;;
+    fake)
+      local f="${PKG_BROWSER_FAKE_DIR:-}/changelog_uri/${pkg}.txt"
+      [[ -r "$f" ]] && cat "$f"
+      ;;
+    *)
+      apt-get changelog --print-uris -- "$pkg" 2>/dev/null \
+        | awk '{print $1}' | tr -d "'"
+      ;;
+  esac
+}
+
+_pkg_backend_index_files() {
+  local info_dir=""
+  case "$(_pkg_backend_resolve)" in
+    termux) info_dir="${PREFIX}/var/lib/dpkg/info" ;;
+    fake)   info_dir="${PKG_BROWSER_FAKE_DIR:-}/files" ;;
+    *)      info_dir="/var/lib/dpkg/info" ;;
+  esac
+  local f pkgname
+  for f in "$info_dir"/*.list(N); do
+    pkgname="${${f:t:r}%:*}"
+    grep -v '^\.$' "$f" \
+      | awk -v p="$pkgname" '{printf "%s\t%s\n",$0,p}'
+  done | sort
+}
+
+_pkg_backend_install() {
+  local -a valid=()
+  local p
+  for p in "$@"; do
+    _pkg_backend_validate_name "$p" || return 2
+    valid+=("$p")
+  done
+  [[ ${#valid} -eq 0 ]] && return 0
+
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      pkg install -y -- "${valid[@]}"
+      ;;
+    fake)
+      if [[ -n "${PKG_BROWSER_FAKE_DIR:-}" ]]; then
+        printf 'install %s\n' "${valid[*]}" >> "${PKG_BROWSER_FAKE_DIR}/actions.log"
+        for p in "${valid[@]}"; do
+          printf '%s\n' "$p" >> "${PKG_BROWSER_FAKE_DIR}/installed.txt"
+        done
+        sort -u -o "${PKG_BROWSER_FAKE_DIR}/installed.txt" "${PKG_BROWSER_FAKE_DIR}/installed.txt"
+      fi
+      return "${PKG_BROWSER_FAKE_INSTALL_RC:-0}"
+      ;;
+    *)
+      local sudo_cmd; sudo_cmd=$(_pkg_adapter_debian_sudo)
+      if [[ -n "$sudo_cmd" ]]; then
+        "$sudo_cmd" apt-get install -y -- "${valid[@]}"
+      else
+        apt-get install -y -- "${valid[@]}"
+      fi
+      ;;
+  esac
+}
+
+_pkg_backend_remove() {
+  local -a valid=()
+  local p
+  for p in "$@"; do
+    _pkg_backend_validate_name "$p" || return 2
+    valid+=("$p")
+  done
+  [[ ${#valid} -eq 0 ]] && return 0
+
+  case "$(_pkg_backend_resolve)" in
+    termux)
+      pkg uninstall -y -- "${valid[@]}"
+      ;;
+    fake)
+      if [[ -n "${PKG_BROWSER_FAKE_DIR:-}" ]]; then
+        printf 'remove %s\n' "${valid[*]}" >> "${PKG_BROWSER_FAKE_DIR}/actions.log"
+        if [[ -r "${PKG_BROWSER_FAKE_DIR}/installed.txt" ]]; then
+          local tmp_inst="${PKG_BROWSER_FAKE_DIR}/installed.tmp"
+          cp "${PKG_BROWSER_FAKE_DIR}/installed.txt" "$tmp_inst"
+          for p in "${valid[@]}"; do
+            grep -vxF "$p" "$tmp_inst" > "${tmp_inst}.next" || true
+            mv "${tmp_inst}.next" "$tmp_inst"
+          done
+          mv "$tmp_inst" "${PKG_BROWSER_FAKE_DIR}/installed.txt"
+        fi
+      fi
+      return "${PKG_BROWSER_FAKE_REMOVE_RC:-0}"
+      ;;
+    *)
+      local sudo_cmd; sudo_cmd=$(_pkg_adapter_debian_sudo)
+      if [[ -n "$sudo_cmd" ]]; then
+        "$sudo_cmd" apt-get remove -y -- "${valid[@]}"
+      else
+        apt-get remove -y -- "${valid[@]}"
+      fi
+      ;;
+  esac
+}
 
 # ================================================================
 #  1. NERD FONTS ICON SYSTEM
@@ -120,8 +459,8 @@ _load_theme() {
   export CURRENT_THEME FZF_COLORS HDR_CLR BDR_CLR STA_CLR
 }
 
-_save_theme()  { echo "$CURRENT_THEME" > "$THEME_FILE" }
-_saved_theme() { [[ -f "$THEME_FILE" ]] && cat "$THEME_FILE" || echo "cyber" }
+_save_theme()  { _state_set_theme "$CURRENT_THEME" }
+_saved_theme() { _state_get_theme }
 
 # ================================================================
 #  ANIMATED SPINNER & CLEANUP
@@ -155,8 +494,8 @@ _spinner_start() {
 
 _spinner_stop() {
   if [[ -n "$_SPINNER_PID" ]] && kill -0 "$_SPINNER_PID" 2>/dev/null; then
-    kill "$_SPINNER_PID" 2>/dev/null
-    wait "$_SPINNER_PID" 2>/dev/null
+    kill "$_SPINNER_PID" 2>/dev/null || true
+    wait "$_SPINNER_PID" 2>/dev/null || true
     _SPINNER_PID=""
   fi
   printf '\r\033[K' >&2
@@ -167,11 +506,13 @@ _spinner_stop() {
 # ================================================================
 _log_activity() {
   local action="$1" pkg="$2"
-  printf '%s  %-8s  %s\n' "$(date '+%Y-%m-%d %H:%M')" "$action" "$pkg" >> "$ACTIVITY_LOG"
-  if [[ -f "$ACTIVITY_LOG" ]]; then
-    local tmp; tmp=$(mktemp "$CACHE_DIR/activity.XXXXXX" 2>/dev/null || mktemp)
-    tail -200 "$ACTIVITY_LOG" > "$tmp" && mv "$tmp" "$ACTIVITY_LOG"
-  fi
+  _state_init
+  local line
+  line=$(printf '%s  %-8s  %s' "$(date '+%Y-%m-%d %H:%M')" "$action" "$pkg")
+  {
+    [[ -r "$ACTIVITY_LOG" ]] && cat "$ACTIVITY_LOG"
+    printf '%s\n' "$line"
+  } | tail -200 | _state_write_atomic "$ACTIVITY_LOG"
 }
 
 _show_activity() {
@@ -206,10 +547,8 @@ _stats_box() {
   total=$(wc -l < "$CACHE_ALL" 2>/dev/null || echo 0)
   inst=$(wc -l  < "$CACHE_INST" 2>/dev/null || echo 0)
   avail=$(wc -l < "$CACHE_AVAIL" 2>/dev/null || echo 0)
-  upgr=0
-  if (( ! IS_TERMUX )); then
-    upgr=$(apt list --upgradable 2>/dev/null | grep -c 'upgradable' || echo 0)
-  fi
+  upgr=$(_pkg_backend_count_upgradable)
+  [[ -z "$upgr" ]] && upgr=0
 
   cols=$(tput cols 2>/dev/null || echo 80)
   w=$(( cols < 72 ? cols - 4 : 68 ))
@@ -245,15 +584,12 @@ _theme_selector() {
   local names=("${(@k)THEMES}")
   local choice
   choice=$(printf '%s\n' "${names[@]}" | sort \
-    | fzf \
+    | _fzf_runner_exec \
         --prompt="  Select theme > " \
         --header="  [ENTER] apply   [ESC] cancel" \
         --height=12 \
-        --border=double \
-        --color="$FZF_COLORS" \
         --preview="echo 'Theme: {}'" \
-        --preview-window="right:20%:wrap" \
-        2>/dev/null)
+        --preview-window="right:20%:wrap")
   if [[ -n "$choice" ]]; then
     _load_theme "$choice"
     _save_theme
@@ -350,42 +686,11 @@ _gradient_print() {
 }
 
 # ================================================================
-#  3. SMOOTH UNICODE PROGRESS BAR
+#  3. SMOOTH UNICODE PROGRESS BAR (delegates to Preview modules)
 # ================================================================
 _size_bar() {
   local kb="$1"
-  local bar_width=20
-  local max_kb=10240 # Scale: 0-10MB
-  local total_steps=160 # bar_width * 8 steps
-  local steps=$(( kb >= max_kb ? total_steps : kb * total_steps / max_kb ))
-  local full_blocks=$(( steps / 8 ))
-  local partial_step=$(( steps % 8 ))
-  local empty_blocks=$(( bar_width - full_blocks - (partial_step > 0 ? 1 : 0) ))
-
-  local bar=""
-  local i
-  for (( i=0; i<full_blocks; i++ )); do bar+="█"; done
-  if (( partial_step > 0 )); then
-    local -a fraction_chars; fraction_chars=("▏" "▎" "▍" "▌" "▋" "▊" "▉")
-    bar+="${fraction_chars[$partial_step]}"
-  fi
-  for (( i=0; i<empty_blocks; i++ )); do bar+="░"; done
-
-  local pct=$(( kb >= max_kb ? 100 : kb * 100 / max_kb ))
-
-  # Colour size logic
-  local clr
-  if   (( kb >= 51200 )); then clr="\033[31m"   # >50MB red
-  elif (( kb >= 10240 )); then clr="\033[33m"   # >10MB yellow
-  elif (( kb >= 1024  )); then clr="\033[32m"   # >1MB  green
-  else                         clr="\033[36m"   # small cyan
-  fi
-
-  if (( USE_GLOW )); then
-    printf '%s %d%%' "$bar" "$pct"
-  else
-    printf '%s%s\033[0m %d%%' "$clr" "$bar" "$pct"
-  fi
+  _preview_render_size_bar "$kb"
 }
 
 # ================================================================
@@ -414,8 +719,7 @@ _dashboard() {
   echo ""
 
   # ── Subtitle & Platform ──────────────────────────────────────────
-  local plat="Debian/Ubuntu"
-  (( IS_TERMUX )) && plat="Termux/Android"
+  local plat; plat=$(_pkg_backend_platform_label)
   printf '%s  Interactive Package Browser  |  %s  |  Theme: %s\033[0m\n\n' \
     "$HDR_CLR" "$plat" "$CURRENT_THEME"
 
@@ -446,196 +750,190 @@ _dashboard() {
 #  CACHE MANAGEMENT
 # ================================================================
 _cache_stale() {
-  [[ ! -f "$CACHE_TS" ]] && return 0
-  local age=$(( $(date +%s) - $(cat "$CACHE_TS") ))
-  (( age > 3600 ))
+  _state_is_stale "$CACHE_ALL" 3600 "$CACHE_TS"
 }
 
 _refresh_cache() {
   _spinner_start "Refreshing package cache"
-  if (( IS_TERMUX )); then
-    local apt_out
-    apt_out=$(apt-cache search '' 2>/dev/null)
-    if [[ -n "$apt_out" ]]; then
-      echo "$apt_out" \
-        | awk '{printf "%-35s  %s\n", $1, substr($0,index($0,$2))}' \
-        | sort -k1,1 > "$CACHE_ALL"
-    else
-      pkg list-all 2>/dev/null \
-        | awk 'NR>1{split($1,a,"/");printf "%-35s  %s %s\n",a[1],$2,$3}' \
-        | sort -k1,1 > "$CACHE_ALL"
-    fi
-    dpkg-query -W -f='${Package}\n' 2>/dev/null | sort > "$CACHE_INST"
-  else
-    apt-cache search '' 2>/dev/null \
-      | awk '{printf "%-35s  %s\n", $1, substr($0,index($0,$2))}' \
-      | sort -k1,1 > "$CACHE_ALL"
-    dpkg-query -W -f='${Package}\n' 2>/dev/null | sort > "$CACHE_INST"
-  fi
-  comm -23 <(awk '{print $1}' "$CACHE_ALL") "$CACHE_INST" > "$CACHE_AVAIL"
-  date +%s > "$CACHE_TS"
+  _state_init
+  _pkg_backend_list_all | _state_write_atomic "$CACHE_ALL"
+  _pkg_backend_list_installed | _state_write_atomic "$CACHE_INST"
+  comm -23 <(awk '{print $1}' "$CACHE_ALL") "$CACHE_INST" | _state_write_atomic "$CACHE_AVAIL"
+  date +%s | _state_write_atomic "$CACHE_TS"
   _spinner_stop
   print -P "${C_OK}[ok] Cache ready ($(wc -l < "$CACHE_ALL") packages)${C_RST}"
 }
 
 _ensure_cache() {
-  if _cache_stale || [[ ! -s "$CACHE_ALL" ]]; then
+  if _cache_stale; then
     _refresh_cache
   fi
 }
 
 _get_pkg_info() {
   local pkg="$1"
-  [[ -z "$pkg" ]] && return
-  [[ ! "$pkg" =~ '^[a-z0-9][a-z0-9+.-]*$' ]] && return
+  _pkg_backend_validate_name "$pkg" || return
   local cache_file="$CACHE_PREVIEW_DIR/${pkg}.txt"
-  local max_age=300
-  local now; now=$(date +%s)
-  local mtime
-  mtime=$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)
-  if [[ ! -f "$cache_file" ]] || (( now - mtime > max_age )); then
-    apt-cache show "$pkg" 2>/dev/null > "$cache_file"
+  if _state_is_stale "$cache_file" 300; then
+    _pkg_backend_show_info "$pkg" | _state_write_atomic "$cache_file"
   fi
   cat "$cache_file"
 }
 
 # ================================================================
-#  FIELD PARSER (with Glow/Markdown and ANSI modes)
+#  PREVIEW EXTRACTOR (in-process data extraction)
 # ================================================================
-_show_fields() {
+_preview_extract_fields() {
   awk '
     /^(Version|Section|Installed-Size|Maintainer|Homepage|Depends|Recommends|Suggests|Description):/ {
-      colon=index($0,":")
-      key=substr($0,1,colon-1); val=substr($0,colon+2)
-      in_desc=(key=="Description")
-      size_kb=0
-      if (key=="Installed-Size") {
-        size_kb=val+0
-        if      (size_kb>=1048576) val=sprintf("%.1f GB  (%s KB)",size_kb/1048576,val)
-        else if (size_kb>=1024)    val=sprintf("%.1f MB  (%s KB)",size_kb/1024,val)
-        else                       val=sprintf("%s KB",val)
+      colon = index($0, ":")
+      key = substr($0, 1, colon - 1)
+      val = substr($0, colon + 2)
+      in_desc = (key == "Description")
+      if (key == "Installed-Size") {
+        size_kb = val + 0
+        if      (size_kb >= 1048576) val = sprintf("%.1f GB  (%s KB)", size_kb / 1048576, val)
+        else if (size_kb >= 1024)    val = sprintf("%.1f MB  (%s KB)", size_kb / 1024, val)
+        else                         val = sprintf("%s KB", val)
       }
-      # Toggle styling for Glow vs Normal Terminal
-      if (ENVIRON["USE_GLOW"] == "1") {
-        printf "**%s:** %s  \n", key, val; next
-      } else {
-        printf "  \033[1;33m%-18s\033[0m  \033[36m%s\033[0m\n", key":", val; next
-      }
+      printf "FIELD\t%s\t%s\n", key, val
+      next
     }
     in_desc && /^ / {
-      if ($0==" .") {
-        if (ENVIRON["USE_GLOW"] == "1") print "\n"; else print ""
+      if ($0 == " .") {
+        printf "DESC_BLANK\t\t\n"
       } else {
-        sub(/^ /,"");
-        if (ENVIRON["USE_GLOW"] == "1") printf "> %s  \n", $0; else printf "    \033[37m%s\033[0m\n", $0
-      }; next
+        sub(/^ /, "")
+        printf "DESC\t\t%s\n", $0
+      }
+      next
     }
-    /^[A-Z]/ { in_desc=0 }
+    /^[A-Z]/ { in_desc = 0 }
   '
 }
 
-_show_size_bar() {
+_preview_extract_size_kb() {
   local pkg="$1"
-  local kb
-  kb=$(_get_pkg_info "$pkg" \
-    | awk '/^Installed-Size:/{print $2; exit}')
-  [[ -z "$kb" || "$kb" == "0" ]] && return
-  if (( USE_GLOW )); then
-    printf '**%-18s**  ' "Size bar:"
-  else
-    printf '  \033[1;33m%-18s\033[0m  ' "Size bar:"
+  _get_pkg_info "$pkg" | awk '/^Installed-Size:/{print $2; exit}'
+}
+
+_preview_extract_size_bar_parts() {
+  local kb="$1"
+  local bar_width=20
+  local max_kb=10240
+  local total_steps=160
+  local steps=$(( kb >= max_kb ? total_steps : kb * total_steps / max_kb ))
+  local full_blocks=$(( steps / 8 ))
+  local partial_step=$(( steps % 8 ))
+  local empty_blocks=$(( bar_width - full_blocks - (partial_step > 0 ? 1 : 0) ))
+
+  local bar=""
+  local i
+  for (( i=0; i<full_blocks; i++ )); do bar+="█"; done
+  if (( partial_step > 0 )); then
+    local -a fraction_chars; fraction_chars=("▏" "▎" "▍" "▌" "▋" "▊" "▉")
+    bar+="${fraction_chars[$partial_step]}"
   fi
-  _size_bar "$kb"
-  printf '\n'
+  for (( i=0; i<empty_blocks; i++ )); do bar+="░"; done
+
+  local pct=$(( kb >= max_kb ? 100 : kb * 100 / max_kb ))
+  local clr
+  if   (( kb >= 51200 )); then clr="31"
+  elif (( kb >= 10240 )); then clr="33"
+  elif (( kb >= 1024  )); then clr="32"
+  else                         clr="36"
+  fi
+  printf '%s\t%d\t%s\n' "$bar" "$pct" "$clr"
 }
 
-# ================================================================
-#  DEPENDENCY TREE GENERATOR
-# ================================================================
-_dep_tree() {
-  local pkg="$1"
+_preview_extract_dep_list() {
+  local field="$1" pkg="$2"
   _get_pkg_info "$pkg" \
-  | awk '
-      /^Depends:/ {
-        sub(/^Depends: /,"")
-        n=split($0,deps,", ")
-        for (i=1;i<=n;i++) {
-          sub(/ \(.*\)/,"",deps[i])
-          sub(/ \|.*$/,"",deps[i])
-          gsub(/^ +| +$/,"",deps[i])
-          if (deps[i]!="") a[++c]=deps[i]
+    | awk -v f="$field" '
+        index($0, f ": ") == 1 {
+          line = substr($0, length(f) + 3)
+          n = split(line, deps, ", ")
+          for (i = 1; i <= n; i++) {
+            sub(/ \(.*\)/, "", deps[i])
+            sub(/ \|.*$/, "", deps[i])
+            gsub(/^ +| +$/, "", deps[i])
+            if (deps[i] != "") print deps[i]
+          }
+          exit
         }
-        for (i=1;i<=c;i++) {
-          conn = (i==c) ? "  └── " : "  ├── "
-          printf "%s%s\n", conn, a[i]
-        }
-        exit
-      }
-    '
+      '
 }
 
-_rec_tree() {
+_preview_extract_file_entries() {
+  local limit="${1:-30}"
+  head -"$limit" | awk '{
+    if      ($0 ~ /\/$/)                         kind = "dir"
+    else if ($0 ~ /\.(sh|zsh|bash|py|rb|pl)$/)   kind = "script"
+    else if ($0 ~ /\.(so|a)$/)                   kind = "lib"
+    else                                         kind = "file"
+    printf "%s\t%s\n", kind, $0
+  }'
+}
+
+_preview_extract_activity() {
   local pkg="$1"
-  _get_pkg_info "$pkg" \
-  | awk '
-      /^Recommends:/ {
-        sub(/^Recommends: /,"")
-        n=split($0,deps,", ")
-        for (i=1;i<=n;i++) {
-          sub(/ \(.*\)/,"",deps[i])
-          sub(/ \|.*$/,"",deps[i])
-          gsub(/^ +| +$/,"",deps[i])
-          if (deps[i]!="") a[++c]=deps[i]
-        }
-        for (i=1;i<=c;i++) {
-          conn = (i==c) ? "  └── " : "  ├── "
-          printf "%s%s\n", conn, a[i]
-        }
-        exit
-      }
-    '
+  local log_file="${2:-$ACTIVITY_LOG}"
+  [[ -r "$log_file" ]] || return 0
+  awk -v p="$pkg" '{
+    for (i = 4; i <= NF; i++) {
+      if ($i == p) { print; break }
+    }
+  }' "$log_file" | tail -5
+}
+
+_preview_fetch_changelog() {
+  local uri="$1"
+  curl -s --proto '=http,https' --max-time 5 "$uri" 2>/dev/null | head -30
 }
 
 # ================================================================
-#  5. TAB-BASED PREVIEWS (WITH GLOW INTEGRATION)
+#  PREVIEW RENDERER (deep dual-mode: markdown | ansi)
 # ================================================================
-TAB_FILE="$CACHE_DIR/preview_tab"
-export TAB_FILE
-
-_next_tab() {
-  local cur; cur=$(cat "$TAB_FILE" 2>/dev/null || echo "info")
-  case "$cur" in
-    info)  echo "deps"  > "$TAB_FILE";;
-    deps)  echo "files" > "$TAB_FILE";;
-    files) echo "log"   > "$TAB_FILE";;
-    *)     echo "info"  > "$TAB_FILE";;
+_preview_render_mode() {
+  case "${PKG_BROWSER_RENDER_MODE:-auto}" in
+    markdown|ansi)
+      printf '%s\n' "$PKG_BROWSER_RENDER_MODE"
+      ;;
+    *)
+      if (( USE_GLOW )); then
+        printf 'markdown\n'
+      else
+        printf 'ansi\n'
+      fi
+      ;;
   esac
 }
 
-_preview_draw_header() {
+_preview_render_header() {
   local pkg="$1" tab="$2"
   local icon_info; icon_info=$(_pkg_icon "$pkg")
   local icon="${icon_info%% *}"
   local icon_color="${icon_info#* }"
 
-  if (( USE_GLOW )); then
+  if [[ "$(_preview_render_mode)" == "markdown" ]]; then
     local t_info="Info" t_deps="Deps" t_files="Files" t_log="Log"
     case "$tab" in
-      info)  t_info="**[Info]**";;
-      deps)  t_deps="**[Deps]**";;
-      files) t_files="**[Files]**";;
-      log)   t_log="**[Log]**";;
+      info)  t_info="**[Info]**" ;;
+      deps)  t_deps="**[Deps]**" ;;
+      files) t_files="**[Files]**" ;;
+      log)   t_log="**[Log]**" ;;
     esac
-    printf '| %s | %s | %s | %s |  *Package:* %s `%s` |\n' "$t_info" "$t_deps" "$t_files" "$t_log" "$icon" "$pkg"
+    printf '| %s | %s | %s | %s |  *Package:* %s `%s` |\n' \
+      "$t_info" "$t_deps" "$t_files" "$t_log" "$icon" "$pkg"
     printf '| :---: | :---: | :---: | :---: | :--- |\n'
   else
     local sep; sep=$(awk 'BEGIN{for(i=0;i<56;i++) printf "\xe2\x94\x80"; print ""}')
     local t_info="  Info " t_deps="  Deps " t_files=" Files " t_log="  Log  "
     case "$tab" in
-      info)  t_info=">[Info]<";;
-      deps)  t_deps=">[Deps]<";;
-      files) t_files=">[Files]<";;
-      log)   t_log=">[Log  ]<";;
+      info)  t_info=">[Info]<" ;;
+      deps)  t_deps=">[Deps]<" ;;
+      files) t_files=">[Files]<" ;;
+      log)   t_log=">[Log  ]<" ;;
     esac
     echo "$sep"
     printf '  %s  %s  %s  %s    \033[1mpackage:\033[0m %b%s \033[1;36m%s\033[0m\n' \
@@ -644,7 +942,7 @@ _preview_draw_header() {
   fi
 }
 
-_preview_draw_status() {
+_preview_render_status() {
   local inst="$1" is_inst="$2"
   local status_str status_clr status_icon
   if (( is_inst )); then
@@ -657,7 +955,8 @@ _preview_draw_status() {
     status_clr=$'\033[31m'
     status_icon="🔴"
   fi
-  if (( USE_GLOW )); then
+
+  if [[ "$(_preview_render_mode)" == "markdown" ]]; then
     printf '\n### Status: %s %s\n\n' "$status_icon" "$status_str"
   else
     printf '  \033[1;33m%-18s\033[0m  %s%s %s\033[0m\n\n' \
@@ -665,165 +964,216 @@ _preview_draw_status() {
   fi
 }
 
+_preview_render_fields() {
+  local mode; mode=$(_preview_render_mode)
+  awk -F'\t' -v mode="$mode" '
+    $1 == "FIELD" {
+      if (mode == "markdown") {
+        printf "**%s:** %s  \n", $2, $3
+      } else {
+        printf "  \033[1;33m%-18s\033[0m  \033[36m%s\033[0m\n", $2":", $3
+      }
+      next
+    }
+    $1 == "DESC_BLANK" {
+      if (mode == "markdown") print "\n"
+      else print ""
+      next
+    }
+    $1 == "DESC" {
+      if (mode == "markdown") printf "> %s  \n", $3
+      else printf "    \033[37m%s\033[0m\n", $3
+      next
+    }
+  '
+}
+
+_preview_render_size_bar() {
+  local kb="$1"
+  local parts; parts=$(_preview_extract_size_bar_parts "$kb")
+  local bar pct clr
+  IFS=$'\t' read -r bar pct clr <<< "$parts"
+  if [[ "$(_preview_render_mode)" == "markdown" ]]; then
+    printf '%s %d%%' "$bar" "$pct"
+  else
+    printf '\033[%sm%s\033[0m %d%%' "$clr" "$bar" "$pct"
+  fi
+}
+
+_preview_render_size_row() {
+  local kb="$1"
+  [[ -z "$kb" || "$kb" == "0" ]] && return 0
+  if [[ "$(_preview_render_mode)" == "markdown" ]]; then
+    printf '**%-18s**  ' "Size bar:"
+  else
+    printf '  \033[1;33m%-18s\033[0m  ' "Size bar:"
+  fi
+  _preview_render_size_bar "$kb"
+  printf '\n'
+}
+
+_preview_render_list_section() {
+  local title="$1" title_clr="$2" item_clr="$3" items="$4" empty_label="${5:-none}"
+  local mode; mode=$(_preview_render_mode)
+
+  if [[ "$mode" == "markdown" ]]; then
+    printf '### %s\n' "$title"
+    if [[ -z "$items" ]]; then
+      [[ "$empty_label" != "omit" ]] && printf '  *(%s)*\n' "$empty_label"
+      return 0
+    fi
+    local lines=("${(@f)items}")
+    local n=${#lines[@]} i conn
+    for (( i=1; i<=n; i++ )); do
+      (( i == n )) && conn="└──" || conn="├──"
+      printf '  * %s %s\n' "$conn" "${lines[$i]}"
+    done
+  else
+    printf '  \033[1;%sm%s:\033[0m\n' "$title_clr" "$title"
+    if [[ -z "$items" ]]; then
+      [[ "$empty_label" != "omit" ]] && printf '  \033[2m(%s)\033[0m\n' "$empty_label"
+      return 0
+    fi
+    local lines=("${(@f)items}")
+    local n=${#lines[@]} i conn
+    for (( i=1; i<=n; i++ )); do
+      (( i == n )) && conn="  └── " || conn="  ├── "
+      printf '\033[33m%s\033[%sm%s\033[0m\n' "$conn" "$item_clr" "${lines[$i]}"
+    done
+  fi
+}
+
+_preview_render_files() {
+  local total="$1" classified="$2"
+  local mode; mode=$(_preview_render_mode)
+
+  if [[ "$mode" == "markdown" ]]; then
+    printf '### Files (%d files)\n\n' "$total"
+    printf '%s\n' "$classified" | awk -F'\t' '
+      $1 == "dir"    { printf "  * **%s**\n", $2; next }
+      $1 == "script" { printf "  * `%s`\n",   $2; next }
+      $1 == "lib"    { printf "  * *%s*\n",   $2; next }
+      $2 != ""       { printf "  * %s\n",     $2 }
+    '
+    (( total > 30 )) && printf '\n  *... (+%d more)*\n' $(( total - 30 ))
+  else
+    printf '  \033[1;33m%-18s\033[0m  \033[36m(%d files)\033[0m\n\n' "Files:" "$total"
+    printf '%s\n' "$classified" | awk -F'\t' '
+      $1 == "dir"    { printf "  \033[34m%s\033[0m\n", $2; next }
+      $1 == "script" { printf "  \033[32m%s\033[0m\n", $2; next }
+      $1 == "lib"    { printf "  \033[35m%s\033[0m\n", $2; next }
+      $2 != ""       { printf "  \033[37m%s\033[0m\n", $2 }
+    '
+    (( total > 30 )) && printf '  \033[2m... (+%d more)\033[0m\n' $(( total - 30 ))
+  fi
+}
+
+_preview_render_notice() {
+  local text="$1" tone="${2:-muted}"
+  if [[ "$(_preview_render_mode)" == "markdown" ]]; then
+    printf '\n*(%s)*\n' "$text"
+  elif [[ "$tone" == "error" ]]; then
+    printf '  \033[31m(%s)\033[0m\n' "$text"
+  else
+    printf '  \033[2m(%s)\033[0m\n' "$text"
+  fi
+}
+
+_preview_render_code_block() {
+  local title="$1" content="$2" empty_text="$3"
+  if [[ "$(_preview_render_mode)" == "markdown" ]]; then
+    printf '### %s\n\n' "$title"
+    if [[ -n "$content" ]]; then
+      printf '```text\n%s\n```\n' "$content"
+    else
+      printf '*(%s)*\n' "$empty_text"
+    fi
+  else
+    printf '  \033[1;33m%s:\033[0m\n' "$title"
+    if [[ -n "$content" ]]; then
+      printf '%s\n' "$content" | awk '{printf "  \033[37m%s\033[0m\n", $0}'
+    else
+      printf '  \033[2m(%s)\033[0m\n' "$empty_text"
+    fi
+  fi
+}
+
+# ================================================================
+#  5. TAB-BASED PREVIEWS
+# ================================================================
+_next_tab() {
+  local cur; cur=$(_state_get_tab)
+  case "$cur" in
+    info)  _state_set_tab "deps"  ;;
+    deps)  _state_set_tab "files" ;;
+    files) _state_set_tab "log"   ;;
+    *)     _state_set_tab "info"  ;;
+  esac
+}
+
 _preview_tab_info() {
   local pkg="$1"
   local lines; lines=$(tput lines 2>/dev/null || echo 24)
-  if (( ! USE_GLOW && lines >= 28 )); then
+  if [[ "$(_preview_render_mode)" == "ansi" ]] && (( lines >= 28 )); then
     _pkg_ascii_art "$pkg"
     echo ""
   fi
-  _get_pkg_info "$pkg" | _show_fields
+  _get_pkg_info "$pkg" | _preview_extract_fields | _preview_render_fields
   echo ""
-  _show_size_bar "$pkg"
+  local kb; kb=$(_preview_extract_size_kb "$pkg")
+  _preview_render_size_row "$kb"
 }
 
 _preview_tab_deps() {
   local pkg="$1"
-  if (( USE_GLOW )); then
-    printf '### Depends\n'
-    local dt; dt=$(_dep_tree "$pkg")
-    [[ -n "$dt" ]] && echo "$dt" | sed 's/├──/* ├──/g; s/└──/* └──/g' || printf '  *(none)*\n'
-    printf '\n### Recommends\n'
-    local rt; rt=$(_rec_tree "$pkg")
-    [[ -n "$rt" ]] && echo "$rt" | sed 's/├──/* ├──/g; s/└──/* └──/g' || printf '  *(none)*\n'
+  local deps recs rdeps
+  deps=$(_preview_extract_dep_list "Depends" "$pkg")
+  recs=$(_preview_extract_dep_list "Recommends" "$pkg")
+  rdeps=$(_pkg_backend_rdepends "$pkg")
+
+  _preview_render_list_section "Depends" "33" "36" "$deps" "none"
+  echo ""
+  _preview_render_list_section "Recommends" "35" "35" "$recs" "none"
+  if [[ -n "$rdeps" ]]; then
     echo ""
-    if (( ! IS_TERMUX )); then
-      local rdeps
-      rdeps=$(apt-cache rdepends \
-                --no-suggests --no-conflicts --no-breaks \
-                --no-replaces --no-enhances "$pkg" 2>/dev/null \
-              | awk 'NR>1&&/^  /{gsub(/^ +/,"");print}' \
-              | head -10)
-      if [[ -n "$rdeps" ]]; then
-        printf '### Needed-by\n'
-        local lines=("${(@f)rdeps}")
-        local n=${#lines[@]}
-        for (( i=1; i<=n; i++ )); do
-          printf '  * %s\n' "${lines[$i]}"
-        done
-      fi
-    fi
-  else
-    printf '  \033[1;33mDepends:\033[0m\n'
-    local dt; dt=$(_dep_tree "$pkg")
-    [[ -n "$dt" ]] && echo "$dt" | sed 's/├──/\033[33m├──\033[36m/g; s/└──/\033[33m└──\033[36m/g' || printf '  \033[2m(none)\033[0m\n'
-    echo ""
-    printf '  \033[1;35mRecommends:\033[0m\n'
-    local rt; rt=$(_rec_tree "$pkg")
-    [[ -n "$rt" ]] && echo "$rt" | sed 's/├──/\033[33m├──\033[35m/g; s/└──/\033[33m└──\033[35m/g' || printf '  \033[2m(none)\033[0m\n'
-    echo ""
-    if (( ! IS_TERMUX )); then
-      local rdeps
-      rdeps=$(apt-cache rdepends \
-                --no-suggests --no-conflicts --no-breaks \
-                --no-replaces --no-enhances "$pkg" 2>/dev/null \
-              | awk 'NR>1&&/^  /{gsub(/^ +/,"");print}' \
-              | head -10)
-      if [[ -n "$rdeps" ]]; then
-        printf '  \033[1;36mNeeded-by:\033[0m\n'
-        local lines=("${(@f)rdeps}")
-        local n=${#lines[@]}
-        for (( i=1; i<=n; i++ )); do
-          local conn
-          (( i==n )) && conn="  \xe2\x94\x94\xe2\x94\x80 " || conn="  \xe2\x94\x9c\xe2\x94\x80 "
-          printf '\033[33m%s\033[0m%s\n' "$conn" "${lines[$i]}"
-        done
-      fi
-    fi
+    _preview_render_list_section "Needed-by" "36" "37" "$rdeps" "omit"
   fi
 }
 
 _preview_tab_files() {
   local pkg="$1" is_inst="$2"
   if (( is_inst )); then
-    local flist total
-    flist=$(dpkg -L "$pkg" 2>/dev/null | grep -v '^\.$' | sort)
-    total=$(echo "$flist" | wc -l)
-    if (( USE_GLOW )); then
-      printf '### Files (%d files)\n\n' "$total"
-      echo "$flist" | head -30 \
-        | awk '{
-            if ($0 ~ /\/$/) printf "  * **%s**\n", $0
-            else if ($0 ~ /\.(sh|zsh|bash|py|rb|pl)$/) printf "  * `%s`\n", $0
-            else if ($0 ~ /\.(so|a)$/) printf "  * *%s*\n", $0
-            else printf "  * %s\n", $0
-          }'
-      (( total > 30 )) && printf '\n  *... (+%d more)*\n' $(( total - 30 ))
+    local flist total classified
+    flist=$(_pkg_backend_list_files "$pkg")
+    if [[ -n "$flist" ]]; then
+      total=$(printf '%s\n' "$flist" | wc -l | tr -d ' ')
+      classified=$(printf '%s\n' "$flist" | _preview_extract_file_entries 30)
     else
-      printf '  \033[1;33m%-18s\033[0m  \033[36m(%d files)\033[0m\n\n' "Files:" "$total"
-      echo "$flist" | head -30 \
-        | awk '{
-            if ($0 ~ /\/$/) printf "  \033[34m%s\033[0m\n", $0
-            else if ($0 ~ /\.(sh|zsh|bash|py|rb|pl)$/) printf "  \033[32m%s\033[0m\n", $0
-            else if ($0 ~ /\.(so|a)$/) printf "  \033[35m%s\033[0m\n", $0
-            else printf "  \033[37m%s\033[0m\n", $0
-          }'
-      (( total > 30 )) && printf '  \033[2m... (+%d more)\033[0m\n' $(( total - 30 ))
+      total=0
+      classified=""
     fi
+    _preview_render_files "$total" "$classified"
   else
-    if (( USE_GLOW )); then
-      printf '\n*Package not installed – no file list*\n'
-    else
-      printf '  \033[31m(package not installed – no file list)\033[0m\n'
-    fi
+    _preview_render_notice "package not installed – no file list" "error"
   fi
 }
 
 _preview_tab_log() {
   local pkg="$1"
-  if (( ! IS_TERMUX )) && command -v curl &>/dev/null; then
-    local uri
-    uri=$(apt-get changelog --print-uris "$pkg" 2>/dev/null \
-          | awk '{print $1}' | tr -d "'")
+  if _pkg_backend_supports_changelog && command -v curl &>/dev/null; then
+    local uri; uri=$(_pkg_backend_changelog_uri "$pkg")
     if [[ -n "$uri" && "$uri" != "null" ]]; then
-      if (( USE_GLOW )); then
-        printf '### Changelog (Live)\n\n'
-        printf '```text\n'
-        curl -s --proto '=http,https' --max-time 5 "$uri" 2>/dev/null | head -30
-        printf '```\n'
-      else
-        printf '  \033[1;33mChangelog\033[0m (live):\n\n'
-        curl -s --proto '=http,https' --max-time 5 "$uri" 2>/dev/null \
-          | head -30 | awk '{printf "  \033[37m%s\033[0m\n", $0}'
-      fi
+      local cl; cl=$(_preview_fetch_changelog "$uri")
+      _preview_render_code_block "Changelog (Live)" "$cl" "Empty changelog"
     else
-      if (( USE_GLOW )); then
-        printf '\n*(Changelog URI unavailable)*\n'
-      else
-        printf '  \033[2m(changelog URI unavailable)\033[0m\n'
-      fi
+      _preview_render_notice "changelog URI unavailable" "muted"
     fi
   else
-    if (( USE_GLOW )); then
-      printf '\n*(Changelog fetch not available on this platform)*\n'
-    else
-      printf '  \033[2m(changelog fetch not available on this platform)\033[0m\n'
-    fi
+    _preview_render_notice "changelog fetch not available on this platform" "muted"
   fi
   echo ""
-  local act_matches=""
-  if [[ -r "$ACTIVITY_LOG" ]]; then
-    act_matches=$(awk -v p="$pkg" '{
-      for (i = 4; i <= NF; i++) {
-        if ($i == p) { print; break }
-      }
-    }' "$ACTIVITY_LOG" | tail -5)
-  fi
-  if (( USE_GLOW )); then
-    printf '### Local Activity\n\n'
-    if [[ -n "$act_matches" ]]; then
-      printf '```text\n%s\n```\n' "$act_matches"
-    else
-      printf '*(No recorded activity)*\n'
-    fi
-  else
-    printf '  \033[1;33mLocal activity:\033[0m\n'
-    if [[ -n "$act_matches" ]]; then
-      printf '%s\n' "$act_matches" | awk '{printf "  \033[37m%s\033[0m\n", $0}'
-    else
-      printf '  \033[2m(no recorded activity)\033[0m\n'
-    fi
-  fi
+  local act_matches; act_matches=$(_preview_extract_activity "$pkg")
+  _preview_render_code_block "Local Activity" "$act_matches" "no recorded activity"
 }
 
 _pkg_preview() {
@@ -831,25 +1181,26 @@ _pkg_preview() {
   [[ -z "$pkg" ]] && return
   pkg="${pkg// /}"; pkg="${pkg%% *}"
   [[ -z "$pkg" ]] && return
-  [[ ! "$pkg" =~ '^[a-z0-9][a-z0-9+.-]*$' ]] && return
+  _pkg_backend_validate_name "$pkg" || return
 
-  local tab; tab=$(cat "$TAB_FILE" 2>/dev/null || echo "info")
-  local inst; inst=$(dpkg-query -W -f='${Status} ${Version}' "$pkg" 2>/dev/null)
+  local tab; tab=$(_state_get_tab)
+  local inst; inst=$(_pkg_backend_status "$pkg")
   local is_inst=0
   echo "$inst" | grep -q '^install ok' && is_inst=1
 
+  local mode; mode=$(_preview_render_mode)
   {
-    _preview_draw_header "$pkg" "$tab"
-    _preview_draw_status "$inst" "$is_inst"
+    _preview_render_header "$pkg" "$tab"
+    _preview_render_status "$inst" "$is_inst"
     case "$tab" in
       info)  _preview_tab_info  "$pkg"             ;;
       deps)  _preview_tab_deps  "$pkg"             ;;
       files) _preview_tab_files "$pkg" "$is_inst"  ;;
       log)   _preview_tab_log   "$pkg"             ;;
     esac
-  } | if (( USE_GLOW )); then
+  } | if [[ "$mode" == "markdown" && -n "${GLOW_CMD:-}" ]]; then
     "$GLOW_CMD" -s dark -
-  elif (( USE_BAT )); then
+  elif [[ "$mode" == "ansi" ]] && (( USE_BAT )); then
     "$BAT_CMD" --color=always --style=plain --language=yaml
   else
     cat
@@ -861,38 +1212,18 @@ _pkg_preview() {
 #  BUILD LIST
 # ================================================================
 _build_list() {
-  local mode="$1"
-  case "$mode" in
-    installed)
-      comm -12 "$CACHE_INST" <(awk '{print $1}' "$CACHE_ALL") \
-      | awk '
-          NR==FNR { want[$1]=1; next }
-          $1 in want {
-            desc=substr($0,index($0,$2))
-            printf "✔ %-33s  %s\n",$1,desc
-          }
-        ' - "$CACHE_ALL"
-      ;;
-    available)
-      awk '
-        NR==FNR { want[$1]=1; next }
-        $1 in want {
-          desc=substr($0,index($0,$2))
-          printf "✘ %-33s  %s\n",$1,desc
-        }
-      ' "$CACHE_AVAIL" "$CACHE_ALL"
-      ;;
-    *)
-      awk '
-        NR==FNR { inst[$1]=1; next }
-        {
-          desc=substr($0,index($0,$2))
-          marker=($1 in inst)?"✔":"✘"
-          printf "%s %-33s  %s\n",marker,$1,desc
-        }
-      ' "$CACHE_INST" "$CACHE_ALL"
-      ;;
-  esac
+  local mode="${1:-all}"
+  awk -v mode="$mode" '
+    NR == FNR { inst[$1] = 1; next }
+    {
+      is_inst = ($1 in inst)
+      if (mode == "installed" && !is_inst) next
+      if (mode == "available" && is_inst)  next
+      desc = substr($0, index($0, $2))
+      marker = is_inst ? "✔" : "✘"
+      printf "%s %-33s  %s\n", marker, $1, desc
+    }
+  ' "$CACHE_INST" "$CACHE_ALL"
 }
 
 # ================================================================
@@ -904,8 +1235,8 @@ _do_action() {
   local -a to_install=() to_remove=()
   for raw in "${pkgs[@]}"; do
     local p; p=$(echo "$raw" | awk '{print $2}')
-    [[ -z "$p" ]] && continue
-    if grep -qx "$p" "$CACHE_INST"; then
+    _pkg_backend_validate_name "$p" || continue
+    if grep -qxF "$p" "$CACHE_INST"; then
       to_remove+=("$p")
     else
       to_install+=("$p")
@@ -927,11 +1258,7 @@ _do_action() {
     print -P "\n${C_OK}[+] Installing: ${to_install[*]}${C_RST}"
     _log_activity "install" "${to_install[*]}"
     local inst_err=0
-    if (( IS_TERMUX )); then
-      pkg install -y -- "${to_install[@]}" || inst_err=$?
-    else
-      ${SUDO} apt-get install -y -- "${to_install[@]}" || inst_err=$?
-    fi
+    _pkg_backend_install "${to_install[@]}" || inst_err=$?
     if [[ $inst_err -eq 0 ]]; then
       print -P "${C_OK}[✔] Installation completed successfully.${C_RST}"
     else
@@ -943,11 +1270,7 @@ _do_action() {
     print -P "\n${C_WARN}[-] Removing: ${to_remove[*]}${C_RST}"
     _log_activity "remove" "${to_remove[*]}"
     local rem_err=0
-    if (( IS_TERMUX )); then
-      pkg uninstall -y -- "${to_remove[@]}" || rem_err=$?
-    else
-      ${SUDO} apt-get remove -y -- "${to_remove[@]}" || rem_err=$?
-    fi
+    _pkg_backend_remove "${to_remove[@]}" || rem_err=$?
     if [[ $rem_err -eq 0 ]]; then
       print -P "${C_OK}[✔] Removal completed successfully.${C_RST}"
     else
@@ -955,70 +1278,176 @@ _do_action() {
     fi
   fi
 
-  rm -f "$CACHE_TS"
-  rm -f "$CACHE_FILES" "$CACHE_FILES_TS"
-  rm -f "$CACHE_PREVIEW_DIR"/*.txt 2>/dev/null
+  _state_invalidate_all
 }
 
 # ================================================================
 #  FILE SEARCH
 # ================================================================
 _file_cache_stale() {
-  [[ ! -s "$CACHE_FILES" ]] && return 0
-  local age=$(( $(date +%s) - $(cat "$CACHE_FILES_TS" 2>/dev/null || echo 0) ))
-  (( age > 3600 ))
+  _state_is_stale "$CACHE_FILES" 3600 "$CACHE_FILES_TS"
 }
 
 _file_search() {
   local script_path="$1"
   if _file_cache_stale; then
     _spinner_start "Building file index"
-    local info_dir="/var/lib/dpkg/info"
-    (( IS_TERMUX )) && info_dir="${PREFIX}/var/lib/dpkg/info"
-    for f in "$info_dir"/*.list(N); do
-      local pkgname="${${f:t:r}%:*}"
-      grep -v '^\.$' "$f" \
-        | awk -v p="$pkgname" '{printf "%s\t%s\n",$0,p}'
-    done | sort > "$CACHE_FILES"
-    date +%s > "$CACHE_FILES_TS"
+    _pkg_backend_index_files | _state_write_atomic "$CACHE_FILES"
+    date +%s | _state_write_atomic "$CACHE_FILES_TS"
     _spinner_stop
     print -P "${C_OK}[ok] File index ($(wc -l < "$CACHE_FILES") files)${C_RST}"
   fi
   _log_activity "search" "(file index)"
+  local preview_cmd
+  preview_cmd="pkg=\$(echo {-1}|tr -d '()'); $(_fzf_runner_callback "$script_path" '_pkg_preview "$2"' '"$pkg"')"
   local selected
   selected=$(
     awk -F'\t' '{printf "%-55s  (%s)\n",$1,$2}' "$CACHE_FILES" \
-    | fzf \
+    | _fzf_runner_exec \
         --ansi --prompt=" 󰍉 [file search] > " \
         --header="  Path/filename fragment  [ESC] back  [ENTER] open pkg" \
-        --preview="pkg=\$(echo {-1}|tr -d '()'); zsh -c 'source \"\$1\"; _pkg_preview \"\$2\"' -- ${(q)script_path} \"\$pkg\"" \
-        --preview-window="down:40%:wrap" \
-        --bind="esc:abort" \
-        --color="$FZF_COLORS" \
-        --pointer="❯" --border=double 2>/dev/null
+        --preview="$preview_cmd" \
+        --preview-window="down:40%:wrap"
   )
   [[ -n "$selected" ]] && echo "$selected" | awk '{gsub(/[()]/,"");print $NF}'
 }
 
 # ================================================================
-#  HEADER / KEYBINDING BAR
+#  FZF RUNNER & SUBSHELL DISPATCH
+#  Deep module owning fzf capability probing, shared picker flags,
+#  safe subshell callback quoting, and keybinding-to-intent decoding.
 # ================================================================
+_FZF_SUPPORTS_BORDER_LABEL=""
+_FZF_RUNNER_OUT=""
+_FZF_RUNNER_EXIT=0
+_FZF_RUNNER_INTENT=""
+
+_fzf_runner_cmd() {
+  printf '%s\n' "${PKG_BROWSER_FZF_CMD:-fzf}"
+}
+
+_fzf_runner_probe_capabilities() {
+  [[ -n "$_FZF_SUPPORTS_BORDER_LABEL" ]] && return 0
+  local fzf_bin; fzf_bin=$(_fzf_runner_cmd)
+  if "$fzf_bin" --border-label="" --version &>/dev/null 2>&1; then
+    _FZF_SUPPORTS_BORDER_LABEL=1
+  else
+    _FZF_SUPPORTS_BORDER_LABEL=0
+  fi
+}
+
+_fzf_runner_callback() {
+  local script_path="$1" snippet="$2"
+  shift 2
+  local cmd="zsh -c 'source \"\$1\"; ${snippet}' -- ${(q)script_path}"
+  local arg
+  for arg in "$@"; do
+    cmd+=" ${arg}"
+  done
+  printf '%s\n' "$cmd"
+}
+
+_fzf_runner_preview_pos() {
+  local cols="${1:-80}"
+  if (( cols < 120 )); then
+    printf 'down:45%%:wrap\n'
+  else
+    printf 'right:48%%:wrap\n'
+  fi
+}
+
+_fzf_runner_next_mode() {
+  case "${1:-all}" in
+    all)       printf 'installed\n' ;;
+    installed) printf 'available\n' ;;
+    *)         printf 'all\n'       ;;
+  esac
+}
+
+_fzf_runner_exec() {
+  local fzf_bin; fzf_bin=$(_fzf_runner_cmd)
+  "$fzf_bin" \
+    --bind="esc:abort" \
+    --color="$FZF_COLORS" \
+    --pointer="❯" \
+    --border=double \
+    "$@" 2>/dev/null
+}
+
+_fzf_runner_decode_intent() {
+  local flag_dir="$1" fzf_exit="$2" fzf_out="$3"
+  local intent="act"
+  if [[ -f "$flag_dir/toggle" ]]; then
+    intent="toggle_filter"
+  elif [[ -f "$flag_dir/filesearch" ]]; then
+    intent="file_search"
+  elif [[ -f "$flag_dir/theme" ]]; then
+    intent="select_theme"
+  elif (( fzf_exit != 0 )) || [[ -z "$fzf_out" ]]; then
+    intent="quit"
+  fi
+  rm -f "$flag_dir/toggle" "$flag_dir/filesearch" "$flag_dir/theme"
+  printf '%s\n' "$intent"
+}
+
 _fzf_header() {
   local mode="$1"
-  local tab; tab=$(cat "$TAB_FILE" 2>/dev/null || echo "info")
+  local tab; tab=$(_state_get_tab)
   printf '  [TAB] select  [ENTER] install/remove  [CTRL-R] refresh  [CTRL-S] files  [CTRL-Y] theme\n'
   printf '  [CTRL-F] filter: %-12s [CTRL-T] preview tab: %-8s [ESC] quit\n' \
     "$mode" "$tab"
 }
 
+_fzf_runner_pick_packages() {
+  local script_path="$1" mode="$2" last_query="$3" flag_dir="$4" tmplist="$5"
+  local cols; cols=$(tput cols 2>/dev/null || echo 80)
+  local preview_pos; preview_pos=$(_fzf_runner_preview_pos "$cols")
+  local preview_cmd; preview_cmd=$(_fzf_runner_callback "$script_path" '_pkg_preview "$2"' '{2}')
+  local reload_cmd; reload_cmd=$(_fzf_runner_callback "$script_path" '_state_invalidate_catalog && _ensure_cache >/dev/null && _build_list "$2"' "${(q)mode}")
+  local next_tab_cmd; next_tab_cmd=$(_fzf_runner_callback "$script_path" '_next_tab')
+
+  local toggle_flag="$flag_dir/toggle"
+  local filesearch_flag="$flag_dir/filesearch"
+  local theme_flag="$flag_dir/theme"
+  rm -f "$toggle_flag" "$filesearch_flag" "$theme_flag"
+
+  _fzf_runner_probe_capabilities
+  local -a border_label=()
+  if (( _FZF_SUPPORTS_BORDER_LABEL )); then
+    border_label=(--border-label=" 󰏖 pkg-browser [$CURRENT_THEME] " --border-label-pos=3)
+  fi
+
+  _FZF_RUNNER_OUT=$(
+    _fzf_runner_exec \
+      --ansi --multi \
+      --query="$last_query" \
+      --prompt=" 󰍉 [search] > " \
+      --header="$(_fzf_header "$mode")" \
+      --preview="$preview_cmd" \
+      --preview-window="$preview_pos" \
+      --bind="tab:toggle+down" \
+      --bind="ctrl-r:reload(${reload_cmd})" \
+      --bind="ctrl-f:execute-silent(touch ${(q)toggle_flag})+abort" \
+      --bind="ctrl-s:execute-silent(touch ${(q)filesearch_flag})+abort" \
+      --bind="ctrl-y:execute-silent(touch ${(q)theme_flag})+abort" \
+      --bind="ctrl-t:execute-silent(${next_tab_cmd})+refresh-preview" \
+      --marker="󰄬" \
+      --margin=1,2 \
+      --info=inline-right \
+      "${border_label[@]}" \
+      < "$tmplist"
+  )
+  _FZF_RUNNER_EXIT=$?
+  _FZF_RUNNER_INTENT=$(_fzf_runner_decode_intent "$flag_dir" "$_FZF_RUNNER_EXIT" "$_FZF_RUNNER_OUT")
+}
+
 # ================================================================
-#  4. MAIN LOOP (MODERNIZED FZF STYLING)
+#  4. MAIN LOOP (THIN INTENT DISPATCH)
 # ================================================================
 main() {
-  if ! command -v fzf &>/dev/null; then
-    local install_hint="sudo apt install fzf"
-    (( EUID == 0 )) && install_hint="apt install fzf"
-    (( IS_TERMUX )) && install_hint="pkg install fzf"
+  local fzf_bin; fzf_bin=$(_fzf_runner_cmd)
+  if ! command -v "$fzf_bin" &>/dev/null; then
+    local install_hint; install_hint=$(_pkg_backend_fzf_install_hint)
     print -P "${C_ERR}Error: fzf required. Run: ${install_hint}${C_RST}"
     exit 1
   fi
@@ -1026,100 +1455,49 @@ main() {
   _CLEANUP_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pkg-browser.XXXXXX" 2>/dev/null || mktemp -d)
   trap '_cleanup' EXIT INT TERM
 
+  _state_init
   _load_theme "$(_saved_theme)"
-  [[ ! -f "$TAB_FILE" ]] && echo "info" > "$TAB_FILE"
+  [[ ! -f "$TAB_FILE" ]] && _state_set_tab "info"
   _ensure_cache
   _dashboard
 
   local mode="all"
   local last_query=""
+  local script_path="${(%):-%x}"
 
   while true; do
-    local cols; cols=$(tput cols 2>/dev/null || echo 80)
-    local preview_pos
-    (( cols < 120 )) && preview_pos="down:45%:wrap" \
-                     || preview_pos="right:48%:wrap"
-
-    local script_path="${(%):-%x}"
-    local preview_cmd="zsh -c 'source \"\$1\"; _pkg_preview \"\$2\"' -- ${(q)script_path} {2}"
-
     local tmplist="$_CLEANUP_TMP_DIR/tmplist"
     _build_list "$mode" > "$tmplist"
 
-    local toggle_flag="$_CLEANUP_TMP_DIR/toggle"
-    local filesearch_flag="$_CLEANUP_TMP_DIR/filesearch"
-    local theme_flag="$_CLEANUP_TMP_DIR/theme"
-    local tab_flag="$_CLEANUP_TMP_DIR/tab"
-    rm -f "$toggle_flag" "$filesearch_flag" "$theme_flag" "$tab_flag"
-
-    local -a fzf_border_label=()
-    fzf --border-label="" --version &>/dev/null 2>&1 \
-      && fzf_border_label=(--border-label=" 󰏖 pkg-browser [$CURRENT_THEME] " --border-label-pos=3)
-
-    local fzf_out
-    fzf_out=$(
-      fzf \
-        --ansi --multi \
-        --query="$last_query" \
-        --prompt=" 󰍉 [search] > " \
-        --header="$(_fzf_header "$mode")" \
-        --preview="$preview_cmd" \
-        --preview-window="$preview_pos" \
-        --bind="tab:toggle+down" \
-        --bind="ctrl-r:reload(zsh -c 'source \"\$1\" && rm -f \"\$2\" && _ensure_cache >/dev/null && _build_list \"\$3\"' -- ${(q)script_path} ${(q)CACHE_TS} ${(q)mode})" \
-        --bind="ctrl-f:execute-silent(touch ${(q)toggle_flag})+abort" \
-        --bind="ctrl-s:execute-silent(touch ${(q)filesearch_flag})+abort" \
-        --bind="ctrl-y:execute-silent(touch ${(q)theme_flag})+abort" \
-        --bind="ctrl-t:execute-silent(touch ${(q)tab_flag}; zsh -c 'source \"\$1\"; _next_tab' -- ${(q)script_path})+refresh-preview" \
-        --bind="esc:abort" \
-        --color="$FZF_COLORS" \
-        --marker="󰄬" --pointer="❯" \
-        --border=double \
-        --margin=1,2 \
-        --info=inline-right \
-        "${fzf_border_label[@]}" \
-        < "$tmplist" 2>/dev/null
-    )
-    local fzf_exit=$?
+    _fzf_runner_pick_packages "$script_path" "$mode" "$last_query" "$_CLEANUP_TMP_DIR" "$tmplist"
     rm -f "$tmplist"
 
-    # ── signal dispatch ──────────────────────────────────────────────
-    if [[ -f "$toggle_flag" ]]; then
-      rm -f "$toggle_flag" "$filesearch_flag" "$theme_flag" "$tab_flag"
-      case "$mode" in
-        all)       mode="installed" ;;
-        installed) mode="available" ;;
-        *)         mode="all"       ;;
-      esac
-      continue
-    fi
-
-    if [[ -f "$filesearch_flag" ]]; then
-      rm -f "$toggle_flag" "$filesearch_flag" "$theme_flag" "$tab_flag"
-      local found_pkg; found_pkg=$(_file_search "$script_path")
-      if [[ -n "$found_pkg" ]]; then
-        last_query="$found_pkg"; mode="all"
-      fi
-      continue
-    fi
-
-    if [[ -f "$theme_flag" ]]; then
-      rm -f "$toggle_flag" "$filesearch_flag" "$theme_flag" "$tab_flag"
-      _theme_selector
-      continue
-    fi
-
-    rm -f "$toggle_flag" "$filesearch_flag" "$theme_flag" "$tab_flag"
-
-    [[ $fzf_exit -ne 0 ]] && break
-    [[ -z "$fzf_out"   ]] && break
-
-    local -a selected
-    while IFS= read -r line; do [[ -n "$line" ]] && selected+=("$line"); done <<< "$fzf_out"
-    _do_action "${selected[@]}"
-
-    print -P "\n${C_TITLE}Press ENTER to continue...${C_RST}"
-    read -r
+    case "$_FZF_RUNNER_INTENT" in
+      toggle_filter)
+        mode=$(_fzf_runner_next_mode "$mode")
+        ;;
+      file_search)
+        local found_pkg; found_pkg=$(_file_search "$script_path")
+        if [[ -n "$found_pkg" ]]; then
+          last_query="$found_pkg"
+          mode="all"
+        fi
+        ;;
+      select_theme)
+        _theme_selector
+        ;;
+      act)
+        local -a selected=()
+        local line
+        while IFS= read -r line; do [[ -n "$line" ]] && selected+=("$line"); done <<< "$_FZF_RUNNER_OUT"
+        _do_action "${selected[@]}"
+        print -P "\n${C_TITLE}Press ENTER to continue...${C_RST}"
+        read -r
+        ;;
+      quit)
+        break
+        ;;
+    esac
   done
 
   _cleanup
