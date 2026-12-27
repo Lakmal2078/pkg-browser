@@ -26,7 +26,9 @@ C_WARN="%F{yellow}%B"; C_ERR="%F{red}%B"; C_RST="%f%b"
 
 # ── Runtime flags ───────────────────────────────────────────────
 SUDO="sudo"
-[[ -n "$PREFIX" && "$PREFIX" == *termux* ]] && SUDO=""
+if (( EUID == 0 )) || [[ -n "${PREFIX:-}" && "$PREFIX" == *termux* ]]; then
+  SUDO=""
+fi
 
 # Check for bat/batcat
 USE_BAT=0; BAT_CMD=""
@@ -95,7 +97,6 @@ _pkg_icon() {
     *)                         echo "󰏖 \033[0m"   ;;  # Default Package (White)
   esac
 }
-export -f _pkg_icon 2>/dev/null || true
 
 # ================================================================
 #  THEME SYSTEM
@@ -172,7 +173,6 @@ _log_activity() {
     tail -200 "$ACTIVITY_LOG" > "$tmp" && mv "$tmp" "$ACTIVITY_LOG"
   fi
 }
-export -f _log_activity 2>/dev/null || true
 
 _show_activity() {
   [[ ! -s "$ACTIVITY_LOG" ]] && return
@@ -219,11 +219,13 @@ _stats_box() {
   printf '%s+' "$BDR_CLR"; printf '%0.s-' $(seq 1 $w); printf '+\n'
 
   local bar_max=$(( w - 34 ))
+  (( bar_max < 1 )) && bar_max=1
   local i_bar=$(( total > 0 ? inst * bar_max / total : 0 ))
+  (( i_bar > bar_max )) && i_bar=$bar_max
   local a_bar=$(( bar_max - i_bar ))
   printf '%s|  \033[32mInstalled  %5d  [' "$BDR_CLR" "$inst"
-  printf '%0.s#' $(seq 1 $i_bar)
-  printf '%0.s.' $(seq 1 $a_bar)
+  (( i_bar > 0 )) && printf '%0.s#' $(seq 1 "$i_bar")
+  (( a_bar > 0 )) && printf '%0.s.' $(seq 1 "$a_bar")
   printf ']\033[0m%s  |\n' "$BDR_CLR"
 
   printf '%s|  \033[36mAvailable  %5d\033[0m%-*s%s|\n' \
@@ -246,7 +248,6 @@ _theme_selector() {
     | fzf \
         --prompt="  Select theme > " \
         --header="  [ENTER] apply   [ESC] cancel" \
-        --header-lines=1 \
         --height=12 \
         --border=double \
         --color="$FZF_COLORS" \
@@ -328,7 +329,6 @@ _pkg_ascii_art() {
       ;;
   esac
 }
-export -f _pkg_ascii_art 2>/dev/null || true
 
 # ================================================================
 #  2. TRUE COLOR (24-BIT) GRADIENT GENERATOR
@@ -348,7 +348,6 @@ _gradient_print() {
   done
   printf '\033[0m\n'
 }
-export -f _gradient_print 2>/dev/null || true
 
 # ================================================================
 #  3. SMOOTH UNICODE PROGRESS BAR
@@ -388,7 +387,6 @@ _size_bar() {
     printf '%s%s\033[0m %d%%' "$clr" "$bar" "$pct"
   fi
 }
-export -f _size_bar 2>/dev/null || true
 
 # ================================================================
 #  DASHBOARD  (startup screen with True Color banner)
@@ -500,7 +498,6 @@ _get_pkg_info() {
   fi
   cat "$cache_file"
 }
-export -f _get_pkg_info 2>/dev/null || true
 
 # ================================================================
 #  FIELD PARSER (with Glow/Markdown and ANSI modes)
@@ -536,7 +533,6 @@ _show_fields() {
     /^[A-Z]/ { in_desc=0 }
   '
 }
-export -f _show_fields 2>/dev/null || true
 
 _show_size_bar() {
   local pkg="$1"
@@ -552,7 +548,6 @@ _show_size_bar() {
   _size_bar "$kb"
   printf '\n'
 }
-export -f _show_size_bar 2>/dev/null || true
 
 # ================================================================
 #  DEPENDENCY TREE GENERATOR
@@ -578,7 +573,6 @@ _dep_tree() {
       }
     '
 }
-export -f _dep_tree 2>/dev/null || true
 
 _rec_tree() {
   local pkg="$1"
@@ -601,7 +595,6 @@ _rec_tree() {
       }
     '
 }
-export -f _rec_tree 2>/dev/null || true
 
 # ================================================================
 #  5. TAB-BASED PREVIEWS (WITH GLOW INTEGRATION)
@@ -618,7 +611,6 @@ _next_tab() {
     *)     echo "info"  > "$TAB_FILE";;
   esac
 }
-export -f _next_tab 2>/dev/null || true
 
 _preview_draw_header() {
   local pkg="$1" tab="$2"
@@ -651,7 +643,6 @@ _preview_draw_header() {
     echo "$sep"
   fi
 }
-export -f _preview_draw_header 2>/dev/null || true
 
 _preview_draw_status() {
   local inst="$1" is_inst="$2"
@@ -673,7 +664,6 @@ _preview_draw_status() {
       "status:" "$status_clr" "$status_icon" "$status_str"
   fi
 }
-export -f _preview_draw_status 2>/dev/null || true
 
 _preview_tab_info() {
   local pkg="$1"
@@ -686,7 +676,6 @@ _preview_tab_info() {
   echo ""
   _show_size_bar "$pkg"
 }
-export -f _preview_tab_info 2>/dev/null || true
 
 _preview_tab_deps() {
   local pkg="$1"
@@ -743,7 +732,6 @@ _preview_tab_deps() {
     fi
   fi
 }
-export -f _preview_tab_deps 2>/dev/null || true
 
 _preview_tab_files() {
   local pkg="$1" is_inst="$2"
@@ -780,7 +768,6 @@ _preview_tab_files() {
     fi
   fi
 }
-export -f _preview_tab_files 2>/dev/null || true
 
 _preview_tab_log() {
   local pkg="$1"
@@ -814,26 +801,30 @@ _preview_tab_log() {
     fi
   fi
   echo ""
+  local act_matches=""
+  if [[ -r "$ACTIVITY_LOG" ]]; then
+    act_matches=$(awk -v p="$pkg" '{
+      for (i = 4; i <= NF; i++) {
+        if ($i == p) { print; break }
+      }
+    }' "$ACTIVITY_LOG" | tail -5)
+  fi
   if (( USE_GLOW )); then
     printf '### Local Activity\n\n'
-    if grep -q " $pkg$" "$ACTIVITY_LOG" 2>/dev/null; then
-      printf '```text\n'
-      grep " $pkg$" "$ACTIVITY_LOG" | tail -5
-      printf '```\n'
+    if [[ -n "$act_matches" ]]; then
+      printf '```text\n%s\n```\n' "$act_matches"
     else
       printf '*(No recorded activity)*\n'
     fi
   else
     printf '  \033[1;33mLocal activity:\033[0m\n'
-    if grep -q " $pkg$" "$ACTIVITY_LOG" 2>/dev/null; then
-      grep " $pkg$" "$ACTIVITY_LOG" | tail -5 \
-        | awk '{printf "  \033[37m%s\033[0m\n", $0}'
+    if [[ -n "$act_matches" ]]; then
+      printf '%s\n' "$act_matches" | awk '{printf "  \033[37m%s\033[0m\n", $0}'
     else
       printf '  \033[2m(no recorded activity)\033[0m\n'
     fi
   fi
 }
-export -f _preview_tab_log 2>/dev/null || true
 
 _pkg_preview() {
   local pkg="$1"
@@ -864,7 +855,6 @@ _pkg_preview() {
     cat
   fi
 }
-export -f _pkg_preview 2>/dev/null || true
 
 
 # ================================================================
@@ -1001,7 +991,6 @@ _file_search() {
     | fzf \
         --ansi --prompt=" 󰍉 [file search] > " \
         --header="  Path/filename fragment  [ESC] back  [ENTER] open pkg" \
-        --header-lines=1 \
         --preview="pkg=\$(echo {-1}|tr -d '()'); zsh -c 'source \"\$1\"; _pkg_preview \"\$2\"' -- ${(q)script_path} \"\$pkg\"" \
         --preview-window="down:40%:wrap" \
         --bind="esc:abort" \
@@ -1027,7 +1016,10 @@ _fzf_header() {
 # ================================================================
 main() {
   if ! command -v fzf &>/dev/null; then
-    print -P "${C_ERR}Error: fzf required. Run: ${IS_TERMUX:+pkg}${IS_TERMUX:-sudo apt} install fzf${C_RST}"
+    local install_hint="sudo apt install fzf"
+    (( EUID == 0 )) && install_hint="apt install fzf"
+    (( IS_TERMUX )) && install_hint="pkg install fzf"
+    print -P "${C_ERR}Error: fzf required. Run: ${install_hint}${C_RST}"
     exit 1
   fi
 
@@ -1071,7 +1063,6 @@ main() {
         --query="$last_query" \
         --prompt=" 󰍉 [search] > " \
         --header="$(_fzf_header "$mode")" \
-        --header-lines=2 \
         --preview="$preview_cmd" \
         --preview-window="$preview_pos" \
         --bind="tab:toggle+down" \
